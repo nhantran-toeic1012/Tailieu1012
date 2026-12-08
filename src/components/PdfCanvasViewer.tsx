@@ -14,7 +14,7 @@ interface PdfCanvasViewerProps {
 export function PdfCanvasViewer({
   blob,
   title,
-  downloadsLocked = true,
+  downloadsLocked = false,
 }: PdfCanvasViewerProps) {
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pageNumber, setPageNumber] = useState(1);

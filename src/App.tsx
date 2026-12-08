@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { isSupabaseConfigured } from './lib/supabase';
 import {
-  FolderItem,
-  MaterialFormat,
-  MaterialItem,
-  PortalBackupPayload,
-  SortOption,
-  TeacherSettings,
-  ViewMode,
-} from './types/portal';
-import { DEFAULT_TEACHER_SETTINGS, storageService } from './services/storageService';
+  addExternalLinkToSupabase,
+  deleteMaterialFromSupabase,
+  fetchMaterials,
+  updateMaterialInSupabase,
+  uploadMaterialToSupabase,
+} from './services/supabaseMaterialsService';
+import {
+  DEFAULT_TEACHER_SETTINGS,
+  portalMetadataService,
+} from './services/portalMetadataService';
 import {
   clearGoogleAccessToken,
   getGoogleAccessToken,
+  getStoredGoogleProfile,
   GoogleAccountProfile,
   googleLogout,
   googleSignIn,
@@ -26,70 +29,103 @@ import {
   DriveFolderInfo,
   ensureAppFolder,
   listDriveFiles,
-  loadCatalogFromDrive,
-  saveCatalogToDrive,
   uploadFileToDrive,
 } from './services/googleDriveService';
+import {
+  AccessCategory,
+  FolderItem,
+  MaterialFormat,
+  MaterialItem,
+  MaterialMetadataOverride,
+  PortalBackupPayload,
+  SortOption,
+  StorageSource,
+  StudentAccessCode,
+  SupabaseMaterialRecord,
+  TeacherSettings,
+  ViewMode,
+  WorkspaceSection,
+} from './types/portal';
 import { filterAndSortMaterials } from './utils/portalLogic';
-import { StudentAccessGate } from './components/StudentAccessGate';
 import { PortalHeader } from './components/PortalHeader';
 import { FolderSidebar } from './components/FolderSidebar';
 import { MaterialWorkspace } from './components/MaterialWorkspace';
-import { StagedUploadPayload, UploadModal } from './components/UploadModal';
-import { PreviewModal } from './components/PreviewModal';
+import {
+  StagedUploadFileItem,
+  StagedUrlPayload,
+  UploadModal,
+} from './components/UploadModal';
 import { EditMaterialModal } from './components/EditMaterialModal';
+import { FileKeyModal } from './components/FileKeyModal';
+import { PreviewModal } from './components/PreviewModal';
+import { KeyManagementWorkspace } from './components/KeyManagementWorkspace';
+import { StudentCodesPanel } from './components/StudentCodesPanel';
+import { StudentAccessGate } from './components/StudentAccessGate';
+import { GoogleDriveWorkspace } from './components/GoogleDriveWorkspace';
 import { SyncBackupModal } from './components/SyncBackupModal';
 import { SettingsModal } from './components/SettingsModal';
+import { AdminPinModal } from './components/AdminPinModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
-import { KeyManagementWorkspace } from './components/KeyManagementWorkspace';
-import { GoogleDriveWorkspace } from './components/GoogleDriveWorkspace';
 
 export default function App() {
-  const [isReady, setIsReady] = useState(false);
-  const [isUnlocked, setIsUnlocked] = useState<boolean>(() =>
-    storageService.isSessionUnlocked(),
+  const [rawRecords, setRawRecords] = useState<SupabaseMaterialRecord[]>([]);
+  const [metadataById, setMetadataById] = useState<
+    Record<string, MaterialMetadataOverride>
+  >(() => portalMetadataService.getMetadataMap());
+  const [folders, setFolders] = useState<FolderItem[]>(() =>
+    portalMetadataService.getFolders(),
+  );
+  const [settings, setSettings] = useState<TeacherSettings>(() =>
+    portalMetadataService.getSettings(),
   );
 
-  const [folders, setFolders] = useState<FolderItem[]>([]);
-  const [materials, setMaterials] = useState<MaterialItem[]>([]);
-  const [settings, setSettings] = useState<TeacherSettings>(DEFAULT_TEACHER_SETTINGS);
-  const [storageBytes, setStorageBytes] = useState(0);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Student mode by default (isAdmin = false)
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminPinModalOpen, setAdminPinModalOpen] = useState(false);
+  const [studentSessionUnlocked, setStudentSessionUnlocked] = useState(false);
 
   // Navigation & filter state
-  const [activeSection, setActiveSection] = useState<'materials' | 'keys' | 'drive'>('materials');
-  const [selectedFolderId, setSelectedFolderId] = useState<string>('all');
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>('materials');
+  const [selectedFolder, setSelectedFolder] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [formatFilter, setFormatFilter] = useState<MaterialFormat | 'all'>('all');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Google Drive integration state (token lives strictly in-memory inside googleAuthService)
-  const [googleUser, setGoogleUser] = useState<GoogleAccountProfile | null>(null);
-  const [googleConnected, setGoogleConnected] = useState(false);
-  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
-  const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
+  // Teacher Key Vault & per-material unlocks
+  const [isKeyVaultUnlocked, setIsKeyVaultUnlocked] = useState(false);
+  const [isStudentCodesUnlocked, setIsStudentCodesUnlocked] = useState(false);
+  const [unlockedMaterialIds, setUnlockedMaterialIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  // Modals
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [editingMaterial, setEditingMaterial] = useState<MaterialItem | null>(null);
+  const [fileKeyMaterial, setFileKeyMaterial] = useState<MaterialItem | null>(null);
+  const [previewMaterial, setPreviewMaterial] = useState<MaterialItem | null>(null);
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<MaterialItem | null>(null);
+  const [pendingDeleteFolder, setPendingDeleteFolder] = useState<FolderItem | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Google Drive state
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(() =>
+    getGoogleAccessToken(),
+  );
+  const [googleProfile, setGoogleProfile] = useState<GoogleAccountProfile | null>(() =>
+    getStoredGoogleProfile(),
+  );
   const [driveFolder, setDriveFolder] = useState<DriveFolderInfo | null>(null);
   const [driveFiles, setDriveFiles] = useState<DriveFileEntry[]>([]);
-  const [isLoadingDrive, setIsLoadingDrive] = useState(false);
-  const [isDriveBusy, setIsDriveBusy] = useState(false);
-  const [driveBusyMessage, setDriveBusyMessage] = useState<string | null>(null);
-
-  // Modals & confirmation state
-  const [uploadOpen, setUploadOpen] = useState(false);
-  const [uploadDefaultTarget, setUploadDefaultTarget] = useState<'local' | 'drive'>('local');
-  const [previewMaterial, setPreviewMaterial] = useState<MaterialItem | null>(null);
-  const [editingMaterial, setEditingMaterial] = useState<MaterialItem | null>(null);
-  const [syncOpen, setSyncOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [pendingDeleteMaterial, setPendingDeleteMaterial] = useState<MaterialItem | null>(
-    null,
-  );
-  const [pendingDeleteFolder, setPendingDeleteFolder] = useState<FolderItem | null>(null);
-
-  // Ephemeral feedback
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [isSigningInGoogle, setIsSigningInGoogle] = useState(false);
+  const [isSyncingDrive, setIsSyncingDrive] = useState(false);
+  const [driveError, setDriveError] = useState<string | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -97,829 +133,797 @@ export default function App() {
 
   useEffect(() => {
     if (!toastMessage) return;
-    const timer = setTimeout(() => setToastMessage(null), 2800);
+    const timer = setTimeout(() => setToastMessage(null), 3200);
     return () => clearTimeout(timer);
   }, [toastMessage]);
 
-  const refreshStorageUsage = useCallback(async () => {
-    const bytes = await storageService.getStorageUsageBytes();
-    setStorageBytes(bytes);
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    storageService.initialize().then(async (initial) => {
-      if (!active) return;
-      setFolders(initial.folders);
-      setMaterials(initial.materials);
-      setSettings(initial.settings);
-      await refreshStorageUsage();
-      if (active) setIsReady(true);
-    });
-    return () => {
-      active = false;
-    };
-  }, [refreshStorageUsage]);
-
-  const handleDriveAuthExpired = useCallback(() => {
-    clearGoogleAccessToken();
-    setGoogleConnected(false);
-    setGoogleAuthError('Phiên kết nối Google Drive đã hết hạn. Vui lòng đăng nhập lại.');
-  }, []);
-
-  const refreshDriveWorkspace = useCallback(
-    async (explicitToken?: string) => {
-      const token = explicitToken ?? getGoogleAccessToken();
-      if (!token) {
-        setGoogleConnected(false);
-        return;
-      }
-      setIsLoadingDrive(true);
-      setGoogleAuthError(null);
-      try {
-        const folder = await ensureAppFolder(token);
-        setDriveFolder(folder);
-        const files = await listDriveFiles(token, folder.id);
-        setDriveFiles(files);
-      } catch (err) {
-        if (err instanceof DriveAuthExpiredError) {
-          handleDriveAuthExpired();
-        } else {
-          setGoogleAuthError(
-            err instanceof Error ? err.message : 'Không thể kết nối Google Drive.',
-          );
-        }
-      } finally {
-        setIsLoadingDrive(false);
-      }
-    },
-    [handleDriveAuthExpired],
-  );
-
-  useEffect(() => {
-    const unsubscribe = initGoogleAuth(
-      (profile, token) => {
-        setGoogleUser(profile);
-        setGoogleConnected(true);
-        void refreshDriveWorkspace(token);
-      },
-      () => {
-        setGoogleConnected(false);
-      },
-    );
-    return unsubscribe;
-  }, [refreshDriveWorkspace]);
-
-  const handleGoogleSignIn = useCallback(async () => {
-    setIsGoogleSigningIn(true);
-    setGoogleAuthError(null);
-    try {
-      const { user, accessToken } = await googleSignIn();
-      setGoogleUser(user);
-      setGoogleConnected(true);
-      await refreshDriveWorkspace(accessToken);
-      showToast(`Đã kết nối Google Drive (${user.email ?? user.displayName ?? 'Google'})`);
-    } catch (err) {
-      const msg =
-        err instanceof Error && err.message.includes('popup-closed-by-user')
-          ? 'Bạn đã đóng cửa sổ đăng nhập Google.'
-          : err instanceof Error
-            ? err.message
-            : 'Đăng nhập Google thất bại. Vui lòng thử lại.';
-      setGoogleAuthError(msg);
-    } finally {
-      setIsGoogleSigningIn(false);
+  // Auto-lock Key Vault and Student Codes when switching sections
+  const handleSelectSection = (section: WorkspaceSection) => {
+    if (section !== 'keys') {
+      setIsKeyVaultUnlocked(false);
     }
-  }, [refreshDriveWorkspace, showToast]);
+    if (section !== 'student_codes') {
+      setIsStudentCodesUnlocked(false);
+    }
+    setActiveSection(section);
+  };
 
-  const handleGoogleSignOut = useCallback(async () => {
-    await googleLogout();
-    setGoogleUser(null);
-    setGoogleConnected(false);
-    setDriveFolder(null);
-    setDriveFiles([]);
-    setGoogleAuthError(null);
-    showToast('Đã ngắt kết nối Google Drive');
-  }, [showToast]);
+  // Load materials from Supabase (ordered newest-first by created_at)
+  const loadMaterials = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      setIsLoading(false);
+      setLoadError(null);
+      setRawRecords([]);
+      return;
+    }
 
-  const selectedFolder = useMemo(
-    () => folders.find((f) => f.id === selectedFolderId) ?? null,
-    [folders, selectedFolderId],
+    setIsLoading(true);
+    setLoadError(null);
+    try {
+      const rows = await fetchMaterials();
+      setRawRecords(rows);
+
+      // Ensure any category from Supabase exists in folders list
+      setFolders((prev) => {
+        const existingNames = new Set(prev.map((f) => f.name));
+        const additions: FolderItem[] = [];
+        for (const row of rows) {
+          const cat = row.category?.trim();
+          if (cat && !existingNames.has(cat)) {
+            existingNames.add(cat);
+            additions.push({
+              id: `folder_sb_${Date.now()}_${additions.length}`,
+              name: cat,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        }
+        if (additions.length === 0) return prev;
+        const next = [...prev, ...additions];
+        portalMetadataService.saveFolders(next);
+        return next;
+      });
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể tải danh sách tài liệu từ Supabase.',
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMaterials();
+  }, [loadMaterials]);
+
+  useEffect(() => {
+    void initGoogleAuth().catch(() => {});
+  }, []);
+
+  const refreshDriveWorkspace = useCallback(async (token: string) => {
+    setIsSyncingDrive(true);
+    setDriveError(null);
+    try {
+      const folder = await ensureAppFolder(token);
+      setDriveFolder(folder);
+      const files = await listDriveFiles(token, folder.id);
+      setDriveFiles(files);
+    } catch (err) {
+      if (err instanceof DriveAuthExpiredError) {
+        clearGoogleAccessToken();
+        setGoogleAccessToken(null);
+        setGoogleProfile(null);
+        setDriveError(err.message);
+      } else {
+        setDriveError(
+          err instanceof Error ? err.message : 'Không thể kết nối Google Drive.',
+        );
+      }
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (googleAccessToken) {
+      void refreshDriveWorkspace(googleAccessToken);
+    }
+  }, [googleAccessToken, refreshDriveWorkspace]);
+
+  // Hydrated materials
+  const materials = useMemo(
+    () => portalMetadataService.hydrateMaterials(rawRecords, metadataById),
+    [rawRecords, metadataById],
   );
+
+  // Sync live preview material when metadata/title updates
+  const activePreviewMaterial = useMemo(() => {
+    if (!previewMaterial) return null;
+    return materials.find((m) => m.id === previewMaterial.id) ?? previewMaterial;
+  }, [materials, previewMaterial]);
+
+  const folderCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const m of materials) {
+      counts[m.folder] = (counts[m.folder] ?? 0) + 1;
+    }
+    return counts;
+  }, [materials]);
 
   const filteredMaterials = useMemo(
     () =>
       filterAndSortMaterials(materials, {
-        folderId: selectedFolderId,
+        folder: selectedFolder,
         format: formatFilter,
         searchQuery,
         sortBy,
       }),
-    [materials, selectedFolderId, formatFilter, searchQuery, sortBy],
+    [materials, selectedFolder, formatFilter, searchQuery, sortBy],
   );
 
-  // Student Access Gate handlers
-  const handleUnlock = (remember: boolean) => {
-    storageService.setSessionUnlocked(true, remember);
-    setIsUnlocked(true);
-    showToast('Đã xác thực học viên · Chào mừng đến với TOEIC 1012');
+  const existingCodes = useMemo(() => materials.map((m) => m.code), [materials]);
+
+  const activeStudentCodesCount = useMemo(
+    () => settings.studentCodes.filter((c) => c.active).length,
+    [settings.studentCodes],
+  );
+
+  // Metadata helper
+  const updateMetadataForId = useCallback(
+    (id: string | number, patch: MaterialMetadataOverride) => {
+      const key = String(id);
+      setMetadataById((prev) => {
+        const next = {
+          ...prev,
+          [key]: { ...(prev[key] ?? {}), ...patch },
+        };
+        portalMetadataService.saveMetadataMap(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  // Upload handlers (Supabase bucket `documents` + `materials` table, or Google Drive)
+  const handleUploadFiles = async (
+    items: StagedUploadFileItem[],
+    storageTarget: StorageSource,
+  ) => {
+    const createdRows: SupabaseMaterialRecord[] = [];
+    const newMetadata: Record<string, MaterialMetadataOverride> = {};
+
+    for (const item of items) {
+      let row: SupabaseMaterialRecord;
+
+      if (storageTarget === 'gdrive') {
+        if (!googleAccessToken) {
+          throw new Error('Vui lòng đăng nhập Google trước khi tải lên Google Drive.');
+        }
+        const folderInfo = driveFolder ?? (await ensureAppFolder(googleAccessToken));
+        setDriveFolder(folderInfo);
+        const driveEntry = await uploadFileToDrive(
+          googleAccessToken,
+          folderInfo.id,
+          item.file,
+        );
+        const driveUrl =
+          driveEntry.webViewLink || `https://drive.google.com/file/d/${driveEntry.id}/view`;
+        row = await addExternalLinkToSupabase({
+          title: item.title,
+          category: item.folder,
+          url: driveUrl,
+          fileName: item.file.name,
+        });
+        newMetadata[String(row.id)] = {
+          code: item.code,
+          accessCategory: item.accessCategory,
+          fileKey: item.fileKey || undefined,
+          description: item.description,
+          fileSize: item.file.size,
+          driveFileId: driveEntry.id,
+          driveWebViewLink: driveUrl,
+        };
+      } else {
+        row = await uploadMaterialToSupabase({
+          title: item.title,
+          category: item.folder,
+          file: item.file,
+        });
+        newMetadata[String(row.id)] = {
+          code: item.code,
+          accessCategory: item.accessCategory,
+          fileKey: item.fileKey || undefined,
+          description: item.description,
+          fileSize: item.file.size,
+        };
+      }
+
+      createdRows.push(row);
+    }
+
+    setMetadataById((prev) => {
+      const next = { ...prev, ...newMetadata };
+      portalMetadataService.saveMetadataMap(next);
+      return next;
+    });
+    setRawRecords((prev) => [...createdRows.reverse(), ...prev]);
+
+    if (storageTarget === 'gdrive' && googleAccessToken) {
+      void refreshDriveWorkspace(googleAccessToken);
+    }
+
+    showToast(`Đã tải lên thành công ${createdRows.length} tài liệu`);
   };
 
-  const handleLock = () => {
-    storageService.setSessionUnlocked(false, false);
-    setIsUnlocked(false);
-    setActiveSection('materials');
-    setPreviewMaterial(null);
-    setUploadOpen(false);
-    setSyncOpen(false);
-    setSettingsOpen(false);
+  const handleAddExternalUrl = async (payload: StagedUrlPayload) => {
+    const row = await addExternalLinkToSupabase({
+      title: payload.title,
+      category: payload.folder,
+      url: payload.url,
+      fileName: 'external-link.url',
+    });
+
+    // Ensure custom category appears in sidebar
+    if (!folders.some((f) => f.name === payload.folder)) {
+      const nextFolders: FolderItem[] = [
+        ...folders,
+        {
+          id: `folder_${Date.now()}`,
+          name: payload.folder,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      setFolders(nextFolders);
+      portalMetadataService.saveFolders(nextFolders);
+    }
+
+    updateMetadataForId(row.id, {
+      code: payload.code,
+      accessCategory: payload.accessCategory,
+      fileKey: payload.fileKey || undefined,
+      description: payload.description,
+    });
+
+    setRawRecords((prev) => [row, ...prev]);
+    showToast(`Đã thêm liên kết "${row.title}"`);
+  };
+
+  // Edit material
+  const handleSaveEditMaterial = async (
+    material: MaterialItem,
+    updates: {
+      title: string;
+      folder: string;
+      code: string;
+      accessCategory: AccessCategory;
+      fileKey: string;
+      description: string;
+    },
+  ) => {
+    const updatedRow = await updateMaterialInSupabase(material.id, {
+      title: updates.title,
+      category: updates.folder,
+    });
+
+    setRawRecords((prev) =>
+      prev.map((row) => (row.id === updatedRow.id ? updatedRow : row)),
+    );
+
+    updateMetadataForId(material.id, {
+      code: updates.code,
+      accessCategory: updates.accessCategory,
+      fileKey: updates.fileKey || undefined,
+      description: updates.description,
+    });
+
+    showToast(`Đã cập nhật "${updatedRow.title}"`);
+  };
+
+  // Save per-material File Key
+  const handleSaveFileKey = (material: MaterialItem, newKey: string) => {
+    updateMetadataForId(material.id, {
+      fileKey: newKey || undefined,
+    });
+    showToast(
+      newKey
+        ? `Đã cập nhật mã Key cho ${material.code}`
+        : `Đã gỡ khóa Key cho ${material.code}`,
+    );
+  };
+
+  // Confirm delete material (Supabase `materials` table + `documents` bucket)
+  const handleConfirmDeleteMaterial = async () => {
+    if (!pendingDelete || !isAdmin) return;
+    const target = pendingDelete;
+    setPendingDelete(null);
+
+    try {
+      await deleteMaterialFromSupabase(target);
+      portalMetadataService.deleteMaterialMetadata(target.id);
+      setMetadataById((prev) => {
+        const next = { ...prev };
+        delete next[String(target.id)];
+        return next;
+      });
+      setRawRecords((prev) => prev.filter((item) => item.id !== target.id));
+      if (previewMaterial?.id === target.id) {
+        setPreviewMaterial(null);
+      }
+      showToast(`Đã xóa tài liệu "${target.title}"`);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Không thể xóa tài liệu. Vui lòng thử lại.',
+      );
+    }
+  };
+
+  // Download material
+  const handleDownloadMaterial = async (material: MaterialItem) => {
+    if (settings.lockDownloads && !isAdmin) {
+      showToast('Chức năng tải tài liệu xuống hiện đang được giáo viên khóa.');
+      return;
+    }
+
+    if (material.format === 'link' || !material.file_url) {
+      if (material.file_url) {
+        window.open(material.file_url, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+
+    const downloadName = material.file_name || `${material.code}-${material.title}`;
+    try {
+      const response = await fetch(material.file_url);
+      if (!response.ok) throw new Error('Download failed');
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = downloadName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      showToast(`Đang tải xuống ${downloadName}`);
+    } catch {
+      const link = document.createElement('a');
+      link.href = material.file_url;
+      link.download = downloadName;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
   };
 
   // Folder CRUD
-  const handleCreateFolder = (name: string, prefix: string) => {
-    const newFolder: FolderItem = {
-      id: `folder-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name,
-      prefix,
-      createdAt: new Date().toISOString(),
-    };
-    const nextFolders = [...folders, newFolder];
-    setFolders(nextFolders);
-    storageService.saveFolders(nextFolders);
-    setActiveSection('materials');
-    setSelectedFolderId(newFolder.id);
+  const handleCreateFolder = (name: string) => {
+    if (!isAdmin) return;
+    if (folders.some((f) => f.name.toLowerCase() === name.toLowerCase())) {
+      showToast(`Thư mục "${name}" đã tồn tại`);
+      return;
+    }
+    const next: FolderItem[] = [
+      ...folders,
+      { id: `folder_${Date.now()}`, name, createdAt: new Date().toISOString() },
+    ];
+    setFolders(next);
+    portalMetadataService.saveFolders(next);
     showToast(`Đã tạo thư mục "${name}"`);
   };
 
-  const handleRenameFolder = (folderId: string, newName: string, newPrefix: string) => {
+  const handleRenameFolder = async (folder: FolderItem, newName: string) => {
+    if (!isAdmin) return;
     const nextFolders = folders.map((f) =>
-      f.id === folderId ? { ...f, name: newName, prefix: newPrefix } : f,
+      f.id === folder.id ? { ...f, name: newName } : f,
     );
     setFolders(nextFolders);
-    storageService.saveFolders(nextFolders);
+    portalMetadataService.saveFolders(nextFolders);
+    if (selectedFolder === folder.name) {
+      setSelectedFolder(newName);
+    }
+
+    // Update affected materials in Supabase
+    const affected = rawRecords.filter((r) => r.category === folder.name);
+    for (const row of affected) {
+      try {
+        const updated = await updateMaterialInSupabase(row.id, {
+          title: row.title,
+          category: newName,
+        });
+        setRawRecords((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item)),
+        );
+      } catch {
+        // Ignore individual row failures
+      }
+    }
     showToast(`Đã đổi tên thư mục thành "${newName}"`);
   };
 
-  const handleConfirmDeleteFolder = async () => {
-    if (!pendingDeleteFolder) return;
-    const targetId = pendingDeleteFolder.id;
-    const remainingFolders = folders.filter((f) => f.id !== targetId);
-
-    const affectedMaterials = materials.filter((m) => m.folderId === targetId);
-    let nextMaterials: MaterialItem[];
-
-    if (remainingFolders.length > 0) {
-      // Reassign materials safely to the first remaining folder so teacher never loses files unexpectedly
-      const fallbackFolderId = remainingFolders[0].id;
-      nextMaterials = materials.map((m) =>
-        m.folderId === targetId ? { ...m, folderId: fallbackFolderId } : m,
-      );
-    } else {
-      nextMaterials = materials.filter((m) => m.folderId !== targetId);
-      await Promise.all(
-        affectedMaterials.map((m) => storageService.deleteFileBlob(m.uid)),
-      );
-      await refreshStorageUsage();
-    }
-
-    setFolders(remainingFolders);
-    setMaterials(nextMaterials);
-    storageService.saveFolders(remainingFolders);
-    storageService.saveMaterials(nextMaterials);
-
-    if (selectedFolderId === targetId) {
-      setSelectedFolderId('all');
-    }
-
-    showToast(
-      affectedMaterials.length > 0 && remainingFolders.length > 0
-        ? `Đã xóa thư mục "${pendingDeleteFolder.name}" và chuyển ${affectedMaterials.length} tài liệu sang "${remainingFolders[0].name}"`
-        : `Đã xóa thư mục "${pendingDeleteFolder.name}"`,
-    );
+  const handleConfirmDeleteFolder = () => {
+    if (!pendingDeleteFolder || !isAdmin) return;
+    const target = pendingDeleteFolder;
     setPendingDeleteFolder(null);
+    const next = folders.filter((f) => f.id !== target.id);
+    setFolders(next);
+    portalMetadataService.saveFolders(next);
+    if (selectedFolder === target.name) {
+      setSelectedFolder('all');
+    }
+    showToast(`Đã xóa thư mục "${target.name}" khỏi thanh bên`);
   };
 
-  // Material CRUD
-  const handleSaveUploads = async (payloads: StagedUploadPayload[]) => {
-    const finalizedItems: MaterialItem[] = [];
-    const needsDrive = payloads.some((p) => p.targetStorage === 'drive' && p.blob);
-
-    let driveToken: string | null = null;
-    let folderInfo = driveFolder;
-    if (needsDrive) {
-      driveToken = getGoogleAccessToken();
-      if (!driveToken) {
-        throw new Error('Phiên Google Drive đã hết hạn. Vui lòng đăng nhập Google lại.');
-      }
-      if (!folderInfo) {
-        folderInfo = await ensureAppFolder(driveToken);
-        setDriveFolder(folderInfo);
-      }
-    }
-
-    for (const p of payloads) {
-      if (p.targetStorage === 'drive' && p.blob && driveToken && folderInfo) {
-        try {
-          const uploaded = await uploadFileToDrive(
-            driveToken,
-            p.blob,
-            `${p.item.id}_${p.item.fileName || `${p.item.id}.${p.item.extension}`}`,
-            p.item.mimeType,
-            folderInfo.id,
-          );
-          finalizedItems.push({
-            ...p.item,
-            sourceKind: 'drive',
-            driveFileId: uploaded.id,
-            driveWebViewLink: uploaded.webViewLink,
-          });
-        } catch (err) {
-          if (err instanceof DriveAuthExpiredError) {
-            handleDriveAuthExpired();
-          }
-          throw err;
-        }
-      } else {
-        if (p.blob) {
-          await storageService.saveFileBlob(p.item.uid, p.blob);
-        }
-        finalizedItems.push(p.item);
-      }
-    }
-
-    const nextMaterials = [...finalizedItems, ...materials];
-    setMaterials(nextMaterials);
-    storageService.saveMaterials(nextMaterials);
-    await refreshStorageUsage();
-    if (needsDrive && driveToken) {
-      await refreshDriveWorkspace(driveToken);
-    }
-    showToast(
-      needsDrive
-        ? finalizedItems.length > 1
-          ? `Đã tải ${finalizedItems.length} tài liệu lên Google Drive`
-          : `Đã tải tài liệu ${finalizedItems[0].id} lên Google Drive`
-        : finalizedItems.length > 1
-          ? `Đã lưu thành công ${finalizedItems.length} tài liệu vào thư viện`
-          : `Đã thêm tài liệu ${finalizedItems[0].id}`,
-    );
+  // Settings & Student codes
+  const handleSaveSettings = (nextSettings: TeacherSettings) => {
+    setSettings(nextSettings);
+    portalMetadataService.saveSettings(nextSettings);
+    showToast('Đã lưu cài đặt bảo mật');
   };
 
-  const handleMigrateLocalToDrive = async (
-    itemsToMove: MaterialItem[],
-    freeLocalAfter: boolean,
-  ) => {
-    const token = getGoogleAccessToken();
-    if (!token) {
-      handleDriveAuthExpired();
-      return;
-    }
-
-    setIsDriveBusy(true);
-    setGoogleAuthError(null);
-    try {
-      const folderInfo = driveFolder ?? (await ensureAppFolder(token));
-      setDriveFolder(folderInfo);
-
-      const updates = new Map<string, { driveFileId: string; driveWebViewLink?: string }>();
-      let movedCount = 0;
-
-      for (const item of itemsToMove) {
-        setDriveBusyMessage(`Đang tải ${item.id} (${movedCount + 1}/${itemsToMove.length}) lên Google Drive...`);
-        const blob = await storageService.getFileBlob(item.uid);
-        if (!blob) continue;
-
-        const uploaded = await uploadFileToDrive(
-          token,
-          blob,
-          `${item.id}_${item.fileName || `${item.id}.${item.extension}`}`,
-          item.mimeType,
-          folderInfo.id,
-        );
-        updates.set(item.uid, {
-          driveFileId: uploaded.id,
-          driveWebViewLink: uploaded.webViewLink,
-        });
-        if (freeLocalAfter) {
-          await storageService.deleteFileBlob(item.uid);
-        }
-        movedCount += 1;
-      }
-
-      if (updates.size > 0) {
-        const now = new Date().toISOString();
-        const nextMaterials = materials.map((m) => {
-          const patch = updates.get(m.uid);
-          if (!patch) return m;
-          return {
-            ...m,
-            sourceKind: 'drive' as const,
-            driveFileId: patch.driveFileId,
-            driveWebViewLink: patch.driveWebViewLink,
-            updatedAt: now,
-          };
-        });
-        setMaterials(nextMaterials);
-        storageService.saveMaterials(nextMaterials);
-      }
-
-      await refreshStorageUsage();
-      await refreshDriveWorkspace(token);
-      showToast(`Đã chuyển thành công ${movedCount} tài liệu lên Google Drive`);
-    } catch (err) {
-      if (err instanceof DriveAuthExpiredError) {
-        handleDriveAuthExpired();
-      } else {
-        setGoogleAuthError(
-          err instanceof Error ? err.message : 'Không thể chuyển tệp lên Google Drive.',
-        );
-      }
-    } finally {
-      setIsDriveBusy(false);
-      setDriveBusyMessage(null);
-    }
-  };
-
-  const handleBackupCatalogToDrive = async () => {
-    const token = getGoogleAccessToken();
-    if (!token) {
-      handleDriveAuthExpired();
-      return;
-    }
-
-    setIsDriveBusy(true);
-    setDriveBusyMessage('Đang sao lưu danh mục tài liệu lên Google Drive...');
-    setGoogleAuthError(null);
-    try {
-      const folderInfo = driveFolder ?? (await ensureAppFolder(token));
-      setDriveFolder(folderInfo);
-      await saveCatalogToDrive(
-        token,
-        {
-          version: 1,
-          exportedAt: new Date().toISOString(),
-          folders,
-          materials,
-        },
-        folderInfo.id,
-      );
-      await refreshDriveWorkspace(token);
-      showToast('Đã sao lưu danh mục TOEIC 1012 lên Google Drive');
-    } catch (err) {
-      if (err instanceof DriveAuthExpiredError) {
-        handleDriveAuthExpired();
-      } else {
-        setGoogleAuthError(
-          err instanceof Error ? err.message : 'Sao lưu danh mục lên Google Drive thất bại.',
-        );
-      }
-    } finally {
-      setIsDriveBusy(false);
-      setDriveBusyMessage(null);
-    }
-  };
-
-  const handleRestoreCatalogFromDrive = async () => {
-    const token = getGoogleAccessToken();
-    if (!token) {
-      handleDriveAuthExpired();
-      return;
-    }
-
-    setIsDriveBusy(true);
-    setDriveBusyMessage('Đang đọc danh mục tài liệu từ Google Drive...');
-    setGoogleAuthError(null);
-    try {
-      const folderInfo = driveFolder ?? (await ensureAppFolder(token));
-      setDriveFolder(folderInfo);
-      const payload = await loadCatalogFromDrive(token, folderInfo.id);
-      if (!payload) {
-        showToast('Chưa có bản sao lưu danh mục nào trên Google Drive.');
-        return;
-      }
-      handleRestoreBackup(payload, 'merge');
-    } catch (err) {
-      if (err instanceof DriveAuthExpiredError) {
-        handleDriveAuthExpired();
-      } else {
-        setGoogleAuthError(
-          err instanceof Error ? err.message : 'Không thể đọc danh mục từ Google Drive.',
-        );
-      }
-    } finally {
-      setIsDriveBusy(false);
-      setDriveBusyMessage(null);
-    }
-  };
-
-  const handleDeleteDriveFileFromCloud = async (file: DriveFileEntry) => {
-    const token = getGoogleAccessToken();
-    if (!token) {
-      handleDriveAuthExpired();
-      return;
-    }
-
-    setIsDriveBusy(true);
-    setDriveBusyMessage(`Đang xóa "${file.name}" khỏi Google Drive...`);
-    setGoogleAuthError(null);
-    try {
-      await deleteDriveFile(token, file.id);
-      const linkedMaterials = materials.filter((m) => m.driveFileId === file.id);
-      if (linkedMaterials.length > 0) {
-        const nextMaterials = materials.filter((m) => m.driveFileId !== file.id);
-        setMaterials(nextMaterials);
-        storageService.saveMaterials(nextMaterials);
-      }
-      await refreshDriveWorkspace(token);
-      showToast(`Đã xóa tệp "${file.name}" khỏi Google Drive`);
-    } catch (err) {
-      if (err instanceof DriveAuthExpiredError) {
-        handleDriveAuthExpired();
-      } else {
-        setGoogleAuthError(
-          err instanceof Error ? err.message : 'Không thể xóa tệp khỏi Google Drive.',
-        );
-      }
-    } finally {
-      setIsDriveBusy(false);
-      setDriveBusyMessage(null);
-    }
-  };
-
-  const handleEditMaterial = (updated: MaterialItem) => {
-    const nextMaterials = materials.map((m) => (m.uid === updated.uid ? updated : m));
-    setMaterials(nextMaterials);
-    storageService.saveMaterials(nextMaterials);
-    if (previewMaterial?.uid === updated.uid) {
-      setPreviewMaterial(updated);
-    }
-    showToast(`Đã cập nhật tài liệu ${updated.id}`);
-  };
-
-  const handleSaveFileKey = (materialUid: string, newAccessKey: string) => {
-    const now = new Date().toISOString();
-    let updatedItem: MaterialItem | null = null;
-    const nextMaterials = materials.map((m) => {
-      if (m.uid !== materialUid) return m;
-      updatedItem = { ...m, accessKey: newAccessKey, updatedAt: now };
-      return updatedItem;
-    });
-    setMaterials(nextMaterials);
-    storageService.saveMaterials(nextMaterials);
-    if (updatedItem && previewMaterial?.uid === materialUid) {
-      setPreviewMaterial(updatedItem);
-    }
-    const label = updatedItem ? (updatedItem as MaterialItem).id : materialUid;
-    showToast(`Đã cập nhật mã Key mới cho tài liệu ${label}`);
-  };
-
-  const handleConfirmDeleteMaterial = async () => {
-    if (!pendingDeleteMaterial) return;
-    const target = pendingDeleteMaterial;
-    const nextMaterials = materials.filter((m) => m.uid !== target.uid);
-    setMaterials(nextMaterials);
-    storageService.saveMaterials(nextMaterials);
-    if (target.sourceKind === 'blob') {
-      await storageService.deleteFileBlob(target.uid);
-      await refreshStorageUsage();
-    } else if (target.sourceKind === 'drive' && target.driveFileId) {
-      const token = getGoogleAccessToken();
-      if (token) {
-        try {
-          await deleteDriveFile(token, target.driveFileId);
-          await refreshDriveWorkspace(token);
-        } catch (err) {
-          if (err instanceof DriveAuthExpiredError) {
-            handleDriveAuthExpired();
-          }
-        }
-      }
-    }
-    if (previewMaterial?.uid === target.uid) {
-      setPreviewMaterial(null);
-    }
-    showToast(`Đã xóa tài liệu ${target.id}`);
-    setPendingDeleteMaterial(null);
-  };
-
-  const handleDownloadMaterial = async (material: MaterialItem) => {
-    if (settings.lockDownloads) {
-      showToast('Chức năng tải tài liệu xuống hiện đang bị khóa.');
-      return;
-    }
-    let blob: Blob | null = null;
-
-    if (material.sourceKind === 'blob') {
-      blob = await storageService.getFileBlob(material.uid);
-      if (!blob) {
-        showToast('Không tìm thấy tệp gốc trong IndexedDB của trình duyệt này.');
-        return;
-      }
-    } else if (material.sourceKind === 'drive' && material.driveFileId) {
-      const token = getGoogleAccessToken();
-      if (!token) {
-        showToast('Vui lòng kết nối Google Drive để tải tệp này về máy.');
-        setActiveSection('drive');
-        return;
-      }
-      try {
-        blob = await downloadDriveFileBlob(token, material.driveFileId);
-      } catch (err) {
-        if (err instanceof DriveAuthExpiredError) {
-          handleDriveAuthExpired();
-        }
-        showToast('Không thể tải tệp từ Google Drive.');
-        return;
-      }
-    } else {
-      return;
-    }
-
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = material.fileName || `${material.id}.${material.extension}`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    showToast(`Đang tải xuống ${link.download}`);
-  };
-
-  const handleCopyText = async (key: string, text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // Fallback copy via temporary textarea if clipboard API is restricted
-      const area = document.createElement('textarea');
-      area.value = text;
-      area.style.position = 'fixed';
-      area.style.opacity = '0';
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand('copy');
-      document.body.removeChild(area);
-    }
-    setCopiedKey(key);
-    showToast(label);
-    setTimeout(() => {
-      setCopiedKey((current) => (current === key ? null : current));
-    }, 1800);
-  };
-
-  // Backup Restore & Settings
-  const handleRestoreBackup = (
-    payload: PortalBackupPayload,
-    mode: 'merge' | 'replace',
-  ) => {
-    if (mode === 'replace') {
-      setFolders(payload.folders);
-      setMaterials(payload.materials);
-      storageService.saveFolders(payload.folders);
-      storageService.saveMaterials(payload.materials);
-      setSelectedFolderId('all');
-      showToast('Đã khôi phục toàn bộ danh mục từ tệp sao lưu');
-      return;
-    }
-
-    const folderMap = new Map(folders.map((f) => [f.id, f]));
-    for (const f of payload.folders) {
-      if (!folderMap.has(f.id)) folderMap.set(f.id, f);
-    }
-    const mergedFolders = Array.from(folderMap.values());
-
-    const existingMatByUid = new Map(materials.map((m) => [m.uid, m]));
-    for (const m of payload.materials) {
-      if (!existingMatByUid.has(m.uid)) existingMatByUid.set(m.uid, m);
-    }
-    const mergedMaterials = Array.from(existingMatByUid.values());
-
-    setFolders(mergedFolders);
-    setMaterials(mergedMaterials);
-    storageService.saveFolders(mergedFolders);
-    storageService.saveMaterials(mergedMaterials);
-    showToast('Đã gộp dữ liệu sao lưu vào thư viện hiện tại');
-  };
-
-  const handleSaveSettings = (updated: TeacherSettings) => {
-    setSettings(updated);
-    storageService.saveSettings(updated);
-    showToast('Đã cập nhật cài đặt bảo mật & đồng bộ');
-  };
-
-  const handleUpdateStudentCodes = (newCodes: string[]) => {
-    const cleaned = Array.from(
-      new Set(newCodes.map((c) => c.trim()).filter(Boolean)),
-    );
-    const updated: TeacherSettings = {
+  const handleUpdateStudentCodes = (nextCodes: StudentAccessCode[]) => {
+    const nextSettings: TeacherSettings = {
       ...settings,
-      studentAccessCodes: cleaned,
+      studentCodes: nextCodes,
     };
-    setSettings(updated);
-    storageService.saveSettings(updated);
-    showToast(`Đã cập nhật danh sách Mã xác thực Học viên (${cleaned.length} mã)`);
+    setSettings(nextSettings);
+    portalMetadataService.saveSettings(nextSettings);
+    showToast('Đã cập nhật danh sách Mã học viên');
   };
 
-  if (!isReady) {
-    return (
-      <div className="min-h-screen bg-[#FFF7F7] flex items-center justify-center p-6">
-        <p className="font-display text-sm font-semibold text-[#6E3B41]">
-          Đang khởi tạo TOEIC 1012...
-        </p>
-      </div>
-    );
-  }
+  // Backup & Restore
+  const handleExportBackup = (): PortalBackupPayload => ({
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    folders,
+    metadataById,
+    settings,
+    materialsSnapshot: materials,
+  });
 
-  if (!isUnlocked) {
-    return (
-      <StudentAccessGate
-        expectedStudentCodes={settings.studentAccessCodes}
-        expectedTeacherCode={settings.pin}
-        defaultRemember={settings.rememberSession}
-        onUnlock={handleUnlock}
-        onUpdateStudentCodes={handleUpdateStudentCodes}
-      />
-    );
-  }
+  const handleImportBackup = (payload: PortalBackupPayload) => {
+    if (Array.isArray(payload.folders) && payload.folders.length > 0) {
+      setFolders(payload.folders);
+      portalMetadataService.saveFolders(payload.folders);
+    }
+    if (payload.metadataById && typeof payload.metadataById === 'object') {
+      setMetadataById(payload.metadataById);
+      portalMetadataService.saveMetadataMap(payload.metadataById);
+    }
+    if (payload.settings && typeof payload.settings === 'object') {
+      const merged: TeacherSettings = {
+        ...DEFAULT_TEACHER_SETTINGS,
+        ...payload.settings,
+      };
+      setSettings(merged);
+      portalMetadataService.saveSettings(merged);
+    }
+  };
 
-  const affectedFolderFileCount = pendingDeleteFolder
-    ? materials.filter((m) => m.folderId === pendingDeleteFolder.id).length
-    : 0;
+  // Google Drive handlers
+  const handleGoogleSignIn = async () => {
+    setIsSigningInGoogle(true);
+    setDriveError(null);
+    try {
+      const { accessToken, profile } = await googleSignIn();
+      setGoogleAccessToken(accessToken);
+      setGoogleProfile(profile);
+      showToast(`Đã kết nối Google Drive (${profile.email})`);
+    } catch (err) {
+      setDriveError(
+        err instanceof Error ? err.message : 'Đăng nhập Google không thành công.',
+      );
+    } finally {
+      setIsSigningInGoogle(false);
+    }
+  };
+
+  const handleGoogleSignOut = () => {
+    googleLogout();
+    setGoogleAccessToken(null);
+    setGoogleProfile(null);
+    setDriveFolder(null);
+    setDriveFiles([]);
+    showToast('Đã đăng xuất Google Drive');
+  };
+
+  const handleDownloadDriveFile = async (file: DriveFileEntry) => {
+    if (!googleAccessToken) return;
+    try {
+      const blob = await downloadDriveFileBlob(googleAccessToken, file.id);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = file.name;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setDriveError(
+        err instanceof Error ? err.message : 'Không thể tải tệp từ Google Drive.',
+      );
+    }
+  };
+
+  const handleDeleteDriveFile = async (file: DriveFileEntry) => {
+    if (!googleAccessToken || !isAdmin) return;
+    try {
+      await deleteDriveFile(googleAccessToken, file.id);
+      setDriveFiles((prev) => prev.filter((f) => f.id !== file.id));
+      showToast(`Đã xóa "${file.name}" trên Google Drive`);
+    } catch (err) {
+      setDriveError(
+        err instanceof Error ? err.message : 'Không thể xóa tệp trên Google Drive.',
+      );
+    }
+  };
+
+  // If teacher explicitly enabled Student Access Gate on entry & not Admin yet
+  const showStudentGate =
+    settings.requireStudentCodeOnEntry && !studentSessionUnlocked && !isAdmin;
 
   return (
-    <div className="min-h-screen bg-white text-[#1A1A1A] flex flex-col">
-      <PortalHeader
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        onOpenUpload={() => {
-          setUploadDefaultTarget(googleConnected ? 'drive' : 'local');
-          setUploadOpen(true);
-        }}
-        onLockPortal={handleLock}
-        onToggleMobileMenu={() => setMobileMenuOpen(true)}
-      />
-
-      <div className="flex-1 flex min-h-0">
-        <FolderSidebar
-          folders={folders}
-          materials={materials}
-          activeSection={activeSection}
-          selectedFolderId={selectedFolderId}
-          googleConnected={googleConnected}
-          onSelectFolder={(folderId) => {
-            setActiveSection('materials');
-            setSelectedFolderId(folderId);
+    <>
+      {showStudentGate ? (
+        <StudentAccessGate
+          studentCodes={settings.studentCodes}
+          onUnlockStudent={() => {
+            setStudentSessionUnlocked(true);
+            showToast('Xác thực Mã học viên thành công');
           }}
-          onSelectKeySection={() => setActiveSection('keys')}
-          onSelectDriveSection={() => setActiveSection('drive')}
-          onCreateFolder={handleCreateFolder}
-          onRenameFolder={handleRenameFolder}
-          onRequestDeleteFolder={setPendingDeleteFolder}
-          onOpenSyncModal={() => setSyncOpen(true)}
-          onOpenSettingsModal={() => setSettingsOpen(true)}
-          mobileOpen={mobileMenuOpen}
-          onCloseMobile={() => setMobileMenuOpen(false)}
+          onOpenAdminLogin={() => setAdminPinModalOpen(true)}
         />
+      ) : (
+        <div className="min-h-screen bg-white text-[#1A1A1A] flex flex-col">
+          <PortalHeader
+            searchQuery={searchQuery}
+            onSearchChange={(q) => {
+              setSearchQuery(q);
+              if (activeSection !== 'materials' && q.trim()) {
+                handleSelectSection('materials');
+              }
+            }}
+            isAdmin={isAdmin}
+            onOpenAdminLogin={() => setAdminPinModalOpen(true)}
+            onExitAdmin={() => {
+              setIsAdmin(false);
+              setPendingDelete(null);
+              setEditingMaterial(null);
+              setFileKeyMaterial(null);
+              showToast('Đã thoát chế độ Quản trị');
+            }}
+            onOpenUpload={() => setUploadModalOpen(true)}
+            onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
+            showStudentLockButton={
+              settings.requireStudentCodeOnEntry && studentSessionUnlocked && !isAdmin
+            }
+            onLockStudentSession={() => {
+              setStudentSessionUnlocked(false);
+              showToast('Đã khóa phiên học viên');
+            }}
+          />
 
-        {activeSection === 'keys' ? (
-          <KeyManagementWorkspace
-            folders={folders}
-            materials={materials}
-            searchQuery={searchQuery}
-            teacherMasterKey={settings.pin}
-            studentAccessCodes={settings.studentAccessCodes}
-            copiedKey={copiedKey}
-            onCopyText={handleCopyText}
-            onSaveFileKey={handleSaveFileKey}
-            onUpdateStudentCodes={handleUpdateStudentCodes}
-            onOpenSettingsModal={() => setSettingsOpen(true)}
-          />
-        ) : activeSection === 'drive' ? (
-          <GoogleDriveWorkspace
-            folders={folders}
-            materials={materials}
-            localStorageBytes={storageBytes}
-            googleUser={googleUser}
-            googleConnected={googleConnected}
-            isSigningIn={isGoogleSigningIn}
-            authError={googleAuthError}
-            driveFolder={driveFolder}
-            driveFiles={driveFiles}
-            isLoadingDrive={isLoadingDrive}
-            isBusy={isDriveBusy}
-            busyMessage={driveBusyMessage}
-            onSignIn={handleGoogleSignIn}
-            onSignOut={handleGoogleSignOut}
-            onRefreshDrive={() => refreshDriveWorkspace()}
-            onMigrateLocalToDrive={handleMigrateLocalToDrive}
-            onBackupCatalogToDrive={handleBackupCatalogToDrive}
-            onRestoreCatalogFromDrive={handleRestoreCatalogFromDrive}
-            onDeleteDriveFile={handleDeleteDriveFileFromCloud}
-            onOpenUploadToDrive={() => {
-              setUploadDefaultTarget('drive');
-              setUploadOpen(true);
-            }}
-          />
-        ) : (
-          <MaterialWorkspace
-            folders={folders}
-            allMaterialsCount={materials.length}
-            filteredMaterials={filteredMaterials}
-            storageBytes={storageBytes}
-            selectedFolder={selectedFolder}
-            formatFilter={formatFilter}
-            onFormatFilterChange={setFormatFilter}
-            sortBy={sortBy}
-            onSortChange={setSortBy}
-            viewMode={viewMode}
-            onViewModeChange={setViewMode}
-            copiedKey={copiedKey}
-            onCopyText={handleCopyText}
-            onPreview={setPreviewMaterial}
-            onEdit={setEditingMaterial}
-            downloadsLocked={settings.lockDownloads}
-            onDownload={handleDownloadMaterial}
-            onRequestDelete={setPendingDeleteMaterial}
-            onOpenUpload={() => {
-              setUploadDefaultTarget(googleConnected ? 'drive' : 'local');
-              setUploadOpen(true);
-            }}
-            searchQuery={searchQuery}
-            onResetFilters={() => {
-              setFormatFilter('all');
-              setSearchQuery('');
-            }}
-          />
-        )}
-      </div>
+          <div className="flex-1 flex min-h-0">
+            <FolderSidebar
+              folders={folders}
+              folderCounts={folderCounts}
+              totalMaterials={materials.length}
+              selectedFolder={selectedFolder}
+              activeSection={activeSection}
+              onSelectFolder={setSelectedFolder}
+              onSelectSection={handleSelectSection}
+              onCreateFolder={handleCreateFolder}
+              onRenameFolder={(f, nextName) => void handleRenameFolder(f, nextName)}
+              onDeleteFolder={setPendingDeleteFolder}
+              onOpenSyncModal={() => setSyncModalOpen(true)}
+              onOpenSettingsModal={() => setSettingsModalOpen(true)}
+              isAdmin={isAdmin}
+              isDriveConnected={Boolean(googleAccessToken)}
+              activeStudentCodesCount={activeStudentCodesCount}
+              mobileOpen={mobileMenuOpen}
+              onCloseMobile={() => setMobileMenuOpen(false)}
+            />
+
+            <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-6 space-y-6 overflow-y-auto">
+              {!isSupabaseConfigured && (
+                <section
+                  role="alert"
+                  className="rounded-[20px] border-2 border-[#F28482] bg-[#FFF7F7] p-5 flex items-start gap-3.5"
+                >
+                  <AlertTriangle
+                    className="w-5 h-5 text-[#C93B4B] shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-1 text-xs sm:text-sm text-[#6B1D26]">
+                    <p className="font-display font-bold">
+                      Chưa cấu hình biến môi trường Supabase
+                    </p>
+                    <p className="text-[#6E3B41] leading-relaxed">
+                      Hãy cấu hình{' '}
+                      <code className="font-mono font-semibold">VITE_SUPABASE_URL</code> và{' '}
+                      <code className="font-mono font-semibold">VITE_SUPABASE_ANON_KEY</code>{' '}
+                      (kèm bảng <code className="font-mono font-semibold">materials</code> và
+                      bucket <code className="font-mono font-semibold">documents</code>) để đồng
+                      bộ tài liệu trực tuyến.
+                    </p>
+                  </div>
+                </section>
+              )}
+
+              {activeSection === 'materials' && (
+                <MaterialWorkspace
+                  allMaterialsCount={materials.length}
+                  filteredMaterials={filteredMaterials}
+                  foldersCount={folders.length}
+                  selectedFolder={selectedFolder}
+                  formatFilter={formatFilter}
+                  onFormatFilterChange={setFormatFilter}
+                  sortBy={sortBy}
+                  onSortChange={setSortBy}
+                  viewMode={viewMode}
+                  onViewModeChange={setViewMode}
+                  isAdmin={isAdmin}
+                  downloadsLocked={settings.lockDownloads}
+                  isLoading={isLoading}
+                  loadError={loadError}
+                  onRefresh={() => void loadMaterials()}
+                  onPreview={setPreviewMaterial}
+                  onDownload={(item) => void handleDownloadMaterial(item)}
+                  onOpenEdit={setEditingMaterial}
+                  onOpenFileKey={setFileKeyMaterial}
+                  onRequestDelete={setPendingDelete}
+                  onOpenUpload={() => setUploadModalOpen(true)}
+                  searchQuery={searchQuery}
+                  onResetFilters={() => {
+                    setSelectedFolder('all');
+                    setFormatFilter('all');
+                    setSearchQuery('');
+                  }}
+                />
+              )}
+
+              {activeSection === 'keys' && (
+                <KeyManagementWorkspace
+                  materials={materials}
+                  folders={folders}
+                  teacherKey={settings.teacherKey}
+                  isUnlocked={isKeyVaultUnlocked}
+                  onUnlock={() => setIsKeyVaultUnlocked(true)}
+                  onLock={() => setIsKeyVaultUnlocked(false)}
+                  onUpdateTeacherKey={(newKey) =>
+                    handleSaveSettings({ ...settings, teacherKey: newKey })
+                  }
+                  onOpenFileKeyModal={setFileKeyMaterial}
+                />
+              )}
+
+              {activeSection === 'student_codes' && (
+                <StudentCodesPanel
+                  studentCodes={settings.studentCodes}
+                  teacherKey={settings.teacherKey}
+                  isUnlocked={isStudentCodesUnlocked}
+                  onUnlock={() => setIsStudentCodesUnlocked(true)}
+                  onLock={() => setIsStudentCodesUnlocked(false)}
+                  onUpdateStudentCodes={handleUpdateStudentCodes}
+                />
+              )}
+
+              {activeSection === 'gdrive' && (
+                <GoogleDriveWorkspace
+                  materials={materials}
+                  isSignedIn={Boolean(googleAccessToken)}
+                  isSigningIn={isSigningInGoogle}
+                  isSyncing={isSyncingDrive}
+                  googleProfile={googleProfile}
+                  driveFolder={driveFolder}
+                  driveFiles={driveFiles}
+                  driveError={driveError}
+                  isAdmin={isAdmin}
+                  onSignIn={handleGoogleSignIn}
+                  onSignOut={handleGoogleSignOut}
+                  onRefreshDrive={async () => {
+                    if (googleAccessToken) await refreshDriveWorkspace(googleAccessToken);
+                  }}
+                  onDownloadDriveFile={handleDownloadDriveFile}
+                  onDeleteDriveFile={handleDeleteDriveFile}
+                />
+              )}
+            </main>
+          </div>
+        </div>
+      )}
 
       {/* Modals */}
-      <UploadModal
-        open={uploadOpen}
-        folders={folders}
-        existingMaterials={materials}
-        defaultFolderId={selectedFolderId}
-        googleConnected={googleConnected}
-        defaultTargetStorage={uploadDefaultTarget}
-        onGoogleSignIn={handleGoogleSignIn}
-        onClose={() => setUploadOpen(false)}
-        onSaveUploads={handleSaveUploads}
+      <AdminPinModal
+        open={adminPinModalOpen}
+        onClose={() => setAdminPinModalOpen(false)}
+        onSuccess={() => {
+          setIsAdmin(true);
+          setAdminPinModalOpen(false);
+          showToast('Đã mở khóa Chế độ Quản trị (Admin)');
+        }}
       />
 
-      <PreviewModal
-        material={previewMaterial}
-        folder={
-          previewMaterial
-            ? folders.find((f) => f.id === previewMaterial.folderId) ?? null
-            : null
-        }
-        googleConnected={googleConnected}
+      <UploadModal
+        open={uploadModalOpen}
+        folders={folders}
+        defaultFolder={selectedFolder}
+        existingCodes={existingCodes}
+        isDriveSignedIn={Boolean(googleAccessToken)}
+        googleProfile={googleProfile}
         onGoogleSignIn={handleGoogleSignIn}
-        onDriveAuthExpired={handleDriveAuthExpired}
-        onClose={() => setPreviewMaterial(null)}
-        downloadsLocked={settings.lockDownloads}
-        onDownload={handleDownloadMaterial}
-        onGoToKeySection={() => setActiveSection('keys')}
+        onClose={() => setUploadModalOpen(false)}
+        onUploadFiles={handleUploadFiles}
+        onAddExternalUrl={handleAddExternalUrl}
       />
 
       <EditMaterialModal
         material={editingMaterial}
         folders={folders}
-        existingMaterials={materials}
         onClose={() => setEditingMaterial(null)}
-        onSave={handleEditMaterial}
-        onGoToKeySection={() => setActiveSection('keys')}
+        onSave={handleSaveEditMaterial}
+      />
+
+      <FileKeyModal
+        material={fileKeyMaterial}
+        teacherKey={settings.teacherKey}
+        isKeyVaultUnlocked={isKeyVaultUnlocked}
+        onUnlockKeyVault={() => setIsKeyVaultUnlocked(true)}
+        onClose={() => setFileKeyMaterial(null)}
+        onSaveFileKey={handleSaveFileKey}
+      />
+
+      <PreviewModal
+        material={activePreviewMaterial}
+        isAdmin={isAdmin}
+        downloadsLocked={settings.lockDownloads}
+        unlockedMaterialIds={unlockedMaterialIds}
+        onUnlockMaterial={(id) =>
+          setUnlockedMaterialIds((prev) => {
+            const next = new Set(prev);
+            next.add(id);
+            return next;
+          })
+        }
+        onOpenFileKeyModal={setFileKeyMaterial}
+        onClose={() => setPreviewMaterial(null)}
+        onDownload={(item) => void handleDownloadMaterial(item)}
       />
 
       <SyncBackupModal
-        open={syncOpen}
-        folders={folders}
+        open={syncModalOpen}
         materials={materials}
-        defaultBaseUrl={settings.defaultExportBaseUrl}
-        onClose={() => setSyncOpen(false)}
-        onRestoreBackup={handleRestoreBackup}
+        defaultBaseUrl={settings.defaultBaseUrl}
+        isAdmin={isAdmin}
+        onClose={() => setSyncModalOpen(false)}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
       />
 
       <SettingsModal
-        open={settingsOpen}
+        open={settingsModalOpen}
         settings={settings}
-        onClose={() => setSettingsOpen(false)}
+        isAdmin={isAdmin}
+        onOpenAdminLogin={() => setAdminPinModalOpen(true)}
+        onClose={() => setSettingsModalOpen(false)}
         onSaveSettings={handleSaveSettings}
       />
 
       <ConfirmDialog
-        open={Boolean(pendingDeleteMaterial)}
+        open={Boolean(pendingDelete)}
         title="Xác nhận xóa tài liệu"
         description={
-          pendingDeleteMaterial
-            ? pendingDeleteMaterial.sourceKind === 'drive'
-              ? `Bạn có chắc muốn xóa tài liệu "${pendingDeleteMaterial.title}" (Mã ${pendingDeleteMaterial.id})? Tệp liên kết trên Google Drive cũng sẽ bị xóa vĩnh viễn nếu đang kết nối.`
-              : `Bạn có chắc muốn xóa tài liệu "${pendingDeleteMaterial.title}" (Mã ${pendingDeleteMaterial.id})? Tệp gốc lưu trong IndexedDB sẽ bị xóa vĩnh viễn.`
+          pendingDelete
+            ? `Bạn có chắc muốn xóa tài liệu "${pendingDelete.title}" (${pendingDelete.code})? Dữ liệu trong bảng materials và tệp trong bucket documents sẽ bị xóa vĩnh viễn.`
             : ''
         }
         confirmLabel="Xóa tài liệu"
-        onConfirm={handleConfirmDeleteMaterial}
-        onCancel={() => setPendingDeleteMaterial(null)}
+        onConfirm={() => void handleConfirmDeleteMaterial()}
+        onCancel={() => setPendingDelete(null)}
       />
 
       <ConfirmDialog
@@ -927,9 +931,7 @@ export default function App() {
         title="Xác nhận xóa thư mục"
         description={
           pendingDeleteFolder
-            ? affectedFolderFileCount > 0 && folders.length > 1
-              ? `Thư mục "${pendingDeleteFolder.name}" hiện có ${affectedFolderFileCount} tài liệu. Khi xóa thư mục này, các tài liệu bên trong sẽ được chuyển an toàn sang thư mục khác.`
-              : `Bạn có chắc muốn xóa thư mục "${pendingDeleteFolder.name}"?`
+            ? `Xóa thư mục "${pendingDeleteFolder.name}" khỏi thanh điều hướng bên trái?`
             : ''
         }
         confirmLabel="Xóa thư mục"
@@ -937,7 +939,6 @@ export default function App() {
         onCancel={() => setPendingDeleteFolder(null)}
       />
 
-      {/* Ephemeral Toast Notification */}
       {toastMessage && (
         <div
           role="status"
@@ -948,6 +949,6 @@ export default function App() {
           <span>{toastMessage}</span>
         </div>
       )}
-    </div>
+    </>
   );
 }

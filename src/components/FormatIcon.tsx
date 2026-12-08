@@ -5,6 +5,7 @@ import {
   Film,
   Globe,
   Headphones,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { MaterialExtension, MaterialFormat } from '../types/portal';
 
@@ -18,6 +19,7 @@ export function FormatIcon({ format, extension, className = 'w-5 h-5' }: FormatI
   if (format === 'html') return <FileCode2 className={className} aria-hidden="true" />;
   if (format === 'audio') return <Headphones className={className} aria-hidden="true" />;
   if (format === 'video') return <Film className={className} aria-hidden="true" />;
+  if (format === 'image') return <ImageIcon className={className} aria-hidden="true" />;
   if (format === 'link') return <Globe className={className} aria-hidden="true" />;
   if (extension === 'xlsx') return <FileSpreadsheet className={className} aria-hidden="true" />;
   return <FileText className={className} aria-hidden="true" />;
@@ -33,6 +35,8 @@ export function getFormatAccentClasses(format: MaterialFormat): string {
       return 'bg-[#FEF3C7] text-[#92400E]';
     case 'video':
       return 'bg-[#E0E7FF] text-[#3730A3]';
+    case 'image':
+      return 'bg-[#E0F2FE] text-[#0369A1]';
     case 'link':
       return 'bg-[#DCFCE7] text-[#166534]';
     case 'document':

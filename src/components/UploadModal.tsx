@@ -1,359 +1,224 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle,
   Cloud,
-  HardDrive,
-  Hash,
+  Database,
+  FilePlus2,
   Link2,
+  Loader2,
   Trash2,
-  UploadCloud,
+  Upload,
   X,
 } from 'lucide-react';
 import {
-  CATEGORY_LABELS,
+  ACCESS_CATEGORIES,
+  AccessCategory,
   FolderItem,
-  MaterialCategory,
-  MaterialExtension,
-  MaterialFormat,
-  MaterialItem,
+  StorageSource,
 } from '../types/portal';
 import {
-  ACCEPTED_FILE_EXTENSIONS,
-  assignBatchIds,
-  defaultAccessKeyForMaterial,
-  detectExternalPlatform,
   detectFileFormat,
-  formatBytes,
-  generateNextId,
+  formatFileSize,
   parseTitleFromFilename,
-  validateMaterialInput,
+  suggestMaterialCode,
 } from '../utils/portalLogic';
-import { FormatIcon, getExtensionLabel } from './FormatIcon';
+import { GoogleAccountProfile } from '../services/googleAuthService';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
-export interface StagedUploadPayload {
-  item: MaterialItem;
-  blob?: Blob;
-  targetStorage?: 'local' | 'drive';
+export interface StagedUploadFileItem {
+  localId: string;
+  file: File;
+  title: string;
+  code: string;
+  folder: string;
+  accessCategory: AccessCategory;
+  fileKey: string;
+  description: string;
 }
 
-interface QueuedFileItem {
-  tempId: string;
-  file: File;
-  id: string;
+export interface StagedUrlPayload {
   title: string;
-  folderId: string;
-  format: MaterialFormat;
-  extension: MaterialExtension;
-  mimeType: string;
-  category: MaterialCategory;
-  notes: string;
+  code: string;
+  folder: string;
+  accessCategory: AccessCategory;
+  fileKey: string;
+  description: string;
+  url: string;
 }
 
 interface UploadModalProps {
   open: boolean;
   folders: FolderItem[];
-  existingMaterials: MaterialItem[];
-  defaultFolderId: string;
-  googleConnected: boolean;
-  defaultTargetStorage?: 'local' | 'drive';
+  defaultFolder: string;
+  existingCodes: string[];
+  isDriveSignedIn: boolean;
+  googleProfile: GoogleAccountProfile | null;
   onGoogleSignIn: () => Promise<void>;
   onClose: () => void;
-  onSaveUploads: (payloads: StagedUploadPayload[]) => Promise<void>;
+  onUploadFiles: (
+    items: StagedUploadFileItem[],
+    storageTarget: StorageSource,
+  ) => Promise<void>;
+  onAddExternalUrl: (payload: StagedUrlPayload) => Promise<void>;
 }
+
+const CUSTOM_CATEGORY_VALUE = '__custom__';
 
 export function UploadModal({
   open,
   folders,
-  existingMaterials,
-  defaultFolderId,
-  googleConnected,
-  defaultTargetStorage = 'local',
+  defaultFolder,
+  existingCodes,
+  isDriveSignedIn,
+  googleProfile,
   onGoogleSignIn,
   onClose,
-  onSaveUploads,
+  onUploadFiles,
+  onAddExternalUrl,
 }: UploadModalProps) {
-  const initialFolderId =
-    defaultFolderId !== 'all' && folders.some((f) => f.id === defaultFolderId)
-      ? defaultFolderId
-      : folders[0]?.id ?? '';
-
   const [activeTab, setActiveTab] = useState<'files' | 'url'>('files');
-  const [targetStorage, setTargetStorage] = useState<'local' | 'drive'>(defaultTargetStorage);
-  const [isDragging, setIsDragging] = useState(false);
-  const [queue, setQueue] = useState<QueuedFileItem[]>([]);
-  const [batchFolderId, setBatchFolderId] = useState(initialFolderId);
-  const [batchCategory, setBatchCategory] = useState<MaterialCategory>('student');
-  const [fileError, setFileError] = useState('');
-  const [isSaving, setIsSaving] = useState(false);
+  const [storageTarget, setStorageTarget] = useState<'supabase' | 'gdrive'>('supabase');
+  const [stagedFiles, setStagedFiles] = useState<StagedUploadFileItem[]>([]);
+  const [dragOver, setDragOver] = useState(false);
 
-  // External URL state
-  const [linkUrl, setLinkUrl] = useState('');
-  const [linkFolderId, setLinkFolderId] = useState(initialFolderId);
-  const [linkId, setLinkId] = useState('');
-  const [linkTitle, setLinkTitle] = useState('');
-  const [linkCategory, setLinkCategory] = useState<MaterialCategory>('student');
-  const [linkNotes, setLinkNotes] = useState('');
-  const [linkErrors, setLinkErrors] = useState<Record<string, string>>({});
+  // URL form state
+  const [urlValue, setUrlValue] = useState('');
+  const [urlTitle, setUrlTitle] = useState('');
+  const [urlFolder, setUrlFolder] = useState('');
+  const [customUrlFolder, setCustomUrlFolder] = useState('');
+  const [urlCode, setUrlCode] = useState('');
+  const [urlAccess, setUrlAccess] = useState<AccessCategory>('Bản học viên');
+  const [urlFileKey, setUrlFileKey] = useState('');
+  const [urlDesc, setUrlDesc] = useState('');
 
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const getFolderPrefix = (folderId: string) =>
-    folders.find((f) => f.id === folderId)?.prefix ?? 'TL';
+  const initialFolder =
+    defaultFolder && defaultFolder !== 'all'
+      ? defaultFolder
+      : folders[0]?.name || 'Smart Listening';
 
   useEffect(() => {
     if (!open) return;
-    const fallbackFolder =
-      defaultFolderId !== 'all' && folders.some((f) => f.id === defaultFolderId)
-        ? defaultFolderId
-        : folders[0]?.id ?? '';
-    setBatchFolderId(fallbackFolder);
-    setLinkFolderId(fallbackFolder);
-    const prefix = folders.find((f) => f.id === fallbackFolder)?.prefix ?? 'TL';
-    const nextSuggestedId = generateNextId(
-      prefix,
-      existingMaterials.map((m) => m.id),
-    );
-    setLinkId(nextSuggestedId);
-    setQueue([]);
-    setFileError('');
-    setLinkUrl('');
-    setLinkTitle('');
-    setLinkNotes('');
-    setLinkCategory('student');
-    setLinkErrors({});
     setActiveTab('files');
-    setTargetStorage(googleConnected && defaultTargetStorage === 'drive' ? 'drive' : 'local');
-  }, [open, defaultFolderId, folders, existingMaterials, googleConnected, defaultTargetStorage]);
+    setStorageTarget('supabase');
+    setStagedFiles([]);
+    setDragOver(false);
+    setUrlValue('');
+    setUrlTitle('');
+    setUrlFolder(initialFolder);
+    setCustomUrlFolder('');
+    setUrlCode(suggestMaterialCode(initialFolder, existingCodes));
+    setUrlAccess('Bản học viên');
+    setUrlFileKey('');
+    setUrlDesc('');
+    setSubmitting(false);
+    setErrorMsg('');
+  }, [open, initialFolder]);
 
   if (!open) return null;
 
-  const enqueueFiles = (fileList: FileList | File[]) => {
+  const appendFiles = (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
     if (incoming.length === 0) return;
 
-    const unsupportedNames: string[] = [];
-    const validFiles: { file: File; info: ReturnType<typeof detectFileFormat> }[] = [];
-
-    for (const file of incoming) {
-      const info = detectFileFormat(file.name, file.type);
-      if (!info.supported) {
-        unsupportedNames.push(file.name);
-      } else {
-        validFiles.push({ file, info });
-      }
-    }
-
-    if (unsupportedNames.length > 0) {
-      setFileError(
-        `Định dạng chưa hỗ trợ: ${unsupportedNames.join(', ')}. Hỗ trợ: ${ACCEPTED_FILE_EXTENSIONS.join(', ')}`,
-      );
-    } else {
-      setFileError('');
-    }
-
-    if (validFiles.length === 0) return;
-
-    const targetFolder = batchFolderId || folders[0]?.id || '';
-    const prefix = getFolderPrefix(targetFolder);
-    const existingIds = [
-      ...existingMaterials.map((m) => m.id),
-      ...queue.map((q) => q.id),
+    const runningCodes = [
+      ...existingCodes,
+      ...stagedFiles.map((item) => item.code),
     ];
-    const generatedIds = assignBatchIds(validFiles.length, prefix, existingIds);
 
-    const newItems: QueuedFileItem[] = validFiles.map(({ file, info }, idx) => ({
-      tempId: `q-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-      file,
-      id: generatedIds[idx],
-      title: parseTitleFromFilename(file.name),
-      folderId: targetFolder,
-      format: info.format,
-      extension: info.extension,
-      mimeType: info.mimeType,
-      category: batchCategory,
-      notes: '',
-    }));
+    const additions: StagedUploadFileItem[] = incoming.map((file, idx) => {
+      const code = suggestMaterialCode(initialFolder, runningCodes);
+      runningCodes.push(code);
+      return {
+        localId: `${Date.now()}_${idx}_${file.name}`,
+        file,
+        title: parseTitleFromFilename(file.name),
+        code,
+        folder: initialFolder,
+        accessCategory: 'Bản học viên',
+        fileKey: '',
+        description: '',
+      };
+    });
 
-    setQueue((prev) => [...prev, ...newItems]);
+    setStagedFiles((prev) => [...prev, ...additions]);
+    setErrorMsg('');
   };
 
-  const handleDrop = (e: React.DragEvent) => {
+  const updateStagedItem = (
+    localId: string,
+    patch: Partial<StagedUploadFileItem>,
+  ) => {
+    setStagedFiles((prev) =>
+      prev.map((item) => (item.localId === localId ? { ...item, ...patch } : item)),
+    );
+  };
+
+  const handleSubmitFiles = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsDragging(false);
-    if (e.dataTransfer.files?.length) {
-      enqueueFiles(e.dataTransfer.files);
+    if (stagedFiles.length === 0) {
+      setErrorMsg('Vui lòng chọn ít nhất 1 tệp để tải lên.');
+      return;
     }
-  };
-
-  const applyBatchFolder = (folderId: string) => {
-    setBatchFolderId(folderId);
-    if (queue.length === 0) return;
-    const prefix = getFolderPrefix(folderId);
-    const newIds = assignBatchIds(
-      queue.length,
-      prefix,
-      existingMaterials.map((m) => m.id),
-    );
-    setQueue((prev) =>
-      prev.map((item, idx) => ({
-        ...item,
-        folderId,
-        id: newIds[idx],
-      })),
-    );
-  };
-
-  const applyBatchCategory = (category: MaterialCategory) => {
-    setBatchCategory(category);
-    setQueue((prev) => prev.map((item) => ({ ...item, category })));
-  };
-
-  const renumberQueueIds = () => {
-    if (queue.length === 0) return;
-    const runningIds = existingMaterials.map((m) => m.id);
-    setQueue((prev) =>
-      prev.map((item) => {
-        const prefix = getFolderPrefix(item.folderId);
-        const next = generateNextId(prefix, runningIds);
-        runningIds.push(next);
-        return { ...item, id: next };
-      }),
-    );
-    setFileError('');
-  };
-
-  const updateQueuedItem = (tempId: string, patch: Partial<QueuedFileItem>) => {
-    setQueue((prev) =>
-      prev.map((item) => (item.tempId === tempId ? { ...item, ...patch } : item)),
-    );
-    if (fileError) setFileError('');
-  };
-
-  const removeQueuedItem = (tempId: string) => {
-    setQueue((prev) => prev.filter((item) => item.tempId !== tempId));
-  };
-
-  const handleSaveBatch = async () => {
-    if (queue.length === 0) {
-      setFileError('Vui lòng chọn hoặc kéo thả ít nhất 1 tệp để tải lên.');
+    if (storageTarget === 'gdrive' && !isDriveSignedIn) {
+      setErrorMsg('Vui lòng đăng nhập Google trước khi lưu lên Google Drive.');
+      return;
+    }
+    const invalid = stagedFiles.find((item) => !item.title.trim());
+    if (invalid) {
+      setErrorMsg(`Vui lòng nhập tiêu đề cho tệp "${invalid.file.name}".`);
       return;
     }
 
-    const seenIds = new Set(existingMaterials.map((m) => m.id.trim().toUpperCase()));
-    for (const q of queue) {
-      const trimmedId = q.id.trim();
-      const trimmedTitle = q.title.trim();
-      if (!trimmedId || !trimmedTitle) {
-        setFileError('Mỗi tài liệu cần có đầy đủ Mã ID và Tiêu đề hiển thị.');
-        return;
-      }
-      if (!/^[A-Za-z0-9_-]{2,24}$/.test(trimmedId)) {
-        setFileError(`Mã ID "${trimmedId}" không hợp lệ (chỉ dùng chữ, số, _, -).`);
-        return;
-      }
-      const upper = trimmedId.toUpperCase();
-      if (seenIds.has(upper)) {
-        setFileError(`Mã ID "${trimmedId}" bị trùng lặp. Hãy nhấn "Đánh số tăng dần" hoặc sửa lại.`);
-        return;
-      }
-      seenIds.add(upper);
-    }
-
-    if (targetStorage === 'drive' && !googleConnected) {
-      setFileError('Vui lòng đăng nhập Google Drive trước khi lưu tệp lên đám mây.');
-      return;
-    }
-
-    setIsSaving(true);
+    setSubmitting(true);
+    setErrorMsg('');
     try {
-      const now = new Date().toISOString();
-      const payloads: StagedUploadPayload[] = queue.map((q, idx) => ({
-        item: {
-          uid: `mat-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-          id: q.id.trim(),
-          title: q.title.trim(),
-          folderId: q.folderId,
-          format: q.format,
-          extension: q.extension,
-          mimeType: q.mimeType,
-          fileName: q.file.name,
-          fileSize: q.file.size,
-          sourceKind: targetStorage === 'drive' ? 'drive' : 'blob',
-          category: q.category,
-          accessKey: defaultAccessKeyForMaterial(q.id),
-          notes: q.notes.trim(),
-          createdAt: now,
-          updatedAt: now,
-        },
-        blob: q.file,
-        targetStorage,
-      }));
-      await onSaveUploads(payloads);
+      await onUploadFiles(stagedFiles, storageTarget);
       onClose();
     } catch (err) {
-      setFileError(
-        err instanceof Error ? err.message : 'Không thể tải tệp lên. Vui lòng thử lại.',
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Không thể tải tài liệu lên.',
       );
     } finally {
-      setIsSaving(false);
+      setSubmitting(false);
     }
   };
 
-  const handleLinkFolderChange = (folderId: string) => {
-    setLinkFolderId(folderId);
-    const prefix = getFolderPrefix(folderId);
-    const nextId = generateNextId(
-      prefix,
-      existingMaterials.map((m) => m.id),
-    );
-    setLinkId(nextId);
-  };
-
-  const handleSaveExternalUrl = async (e: React.FormEvent) => {
+  const handleSubmitUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    const validation = validateMaterialInput(
-      {
-        id: linkId,
-        title: linkTitle,
-        folderId: linkFolderId,
-        sourceKind: 'link',
-        externalUrl: linkUrl,
-      },
-      existingMaterials,
-    );
+    const effectiveFolder =
+      urlFolder === CUSTOM_CATEGORY_VALUE
+        ? customUrlFolder.trim() || 'Smart Listening'
+        : urlFolder;
 
-    if (!validation.valid) {
-      setLinkErrors(validation.errors);
+    if (!urlValue.trim()) {
+      setErrorMsg('Vui lòng nhập đường link tài liệu.');
+      return;
+    }
+    if (!urlTitle.trim()) {
+      setErrorMsg('Vui lòng nhập Tiêu đề tài liệu.');
       return;
     }
 
-    setIsSaving(true);
+    setSubmitting(true);
+    setErrorMsg('');
     try {
-      const now = new Date().toISOString();
-      const payload: StagedUploadPayload = {
-        item: {
-          uid: `mat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          id: linkId.trim(),
-          title: linkTitle.trim(),
-          folderId: linkFolderId,
-          format: 'link',
-          extension: 'url',
-          mimeType: 'text/uri-list',
-          fileSize: 0,
-          externalUrl: linkUrl.trim(),
-          sourceKind: 'link',
-          category: linkCategory,
-          accessKey: defaultAccessKeyForMaterial(linkId),
-          notes: linkNotes.trim(),
-          createdAt: now,
-          updatedAt: now,
-        },
-      };
-      await onSaveUploads([payload]);
+      await onAddExternalUrl({
+        title: urlTitle.trim(),
+        code: urlCode.trim() || suggestMaterialCode(effectiveFolder, existingCodes),
+        folder: effectiveFolder,
+        accessCategory: urlAccess,
+        fileKey: urlFileKey.trim(),
+        description: urlDesc.trim(),
+        url: urlValue.trim(),
+      });
       onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Không thể lưu đường link.');
     } finally {
-      setIsSaving(false);
+      setSubmitting(false);
     }
   };
 
@@ -362,104 +227,101 @@ export function UploadModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="upload-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#1A1A1A]/45 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-[#1A1A1A]/50 backdrop-blur-[2px]"
     >
-      <div className="w-full max-w-4xl max-h-[90vh] bg-white rounded-[20px] border border-[#F2C6C6] shadow-2xl flex flex-col overflow-hidden">
+      <div className="w-full max-w-3xl max-h-[92vh] bg-white rounded-[20px] border border-[#F2C6C6] shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-6 py-4 bg-[#FCE4E4] border-b-[3px] border-[#6B1D26] flex items-center justify-between gap-4">
+        <div className="px-6 py-4 bg-[#FCE4E4] border-b-[3px] border-[#6B1D26] flex items-center justify-between gap-3 shrink-0">
           <div>
-            <h2 id="upload-modal-title" className="font-display text-lg font-bold text-[#1A1A1A]">
+            <h2
+              id="upload-modal-title"
+              className="font-display text-lg font-bold text-[#1A1A1A]"
+            >
               Tải tài liệu giảng dạy lên hệ thống
             </h2>
             <p className="text-xs text-[#6E3B41] mt-0.5">
-              Hỗ trợ kéo thả hàng loạt (.html, .pdf, .docx, .xlsx, .tex, .mp3, .wav, .m4a, .mp4) hoặc dán Link ngoài
+              Hỗ trợ kéo thả hàng loạt (.html, .pdf, .docx, .xlsx, .tex, .mp3, .wav, .mp4, ảnh)
+              hoặc dán Link ngoài
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Đóng cửa sổ tải lên"
-            className="p-2 rounded-full text-[#6B1D26] hover:bg-white/70 transition-colors cursor-pointer"
+            aria-label="Đóng hộp thoại tải tài liệu"
+            className="p-1.5 rounded-full text-[#6B1D26] hover:bg-white/70 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Mode Switch Tabs */}
-        <div className="px-6 pt-4 pb-2 flex items-center gap-2 border-b border-[#FCE4E4]">
+        {/* Mode Tabs */}
+        <div className="px-6 pt-4 pb-2 flex flex-wrap items-center gap-2 border-b border-[#FCE4E4]">
           <button
             type="button"
-            onClick={() => setActiveTab('files')}
-            aria-pressed={activeTab === 'files'}
+            onClick={() => {
+              setActiveTab('files');
+              setErrorMsg('');
+            }}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
               activeTab === 'files'
                 ? 'bg-[#C93B4B] text-white'
-                : 'bg-[#FFF7F7] text-[#6E3B41] hover:bg-[#FCE4E4]'
+                : 'bg-[#FFF7F7] text-[#6B1D26] border border-[#F2C6C6]'
             }`}
           >
-            <UploadCloud className="w-4 h-4" aria-hidden="true" />
+            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Tải tệp lên (Hàng loạt)</span>
           </button>
+
           <button
             type="button"
-            onClick={() => setActiveTab('url')}
-            aria-pressed={activeTab === 'url'}
+            onClick={() => {
+              setActiveTab('url');
+              setErrorMsg('');
+            }}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
               activeTab === 'url'
                 ? 'bg-[#C93B4B] text-white'
-                : 'bg-[#FFF7F7] text-[#6E3B41] hover:bg-[#FCE4E4]'
+                : 'bg-[#FFF7F7] text-[#6B1D26] border border-[#F2C6C6]'
             }`}
           >
-            <Link2 className="w-4 h-4" aria-hidden="true" />
+            <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Thêm bằng đường link (URL)</span>
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-6 space-y-5">
           {activeTab === 'files' ? (
-            <div className="space-y-5">
-              {/* Storage Destination Toggle: Local IndexedDB vs Google Drive */}
-              <div className="p-3.5 rounded-[16px] bg-[#FFF7F7] border border-[#F2D2D2] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="space-y-0.5">
-                  <p className="text-xs font-bold text-[#6B1D26]">Nơi lưu trữ tệp gốc</p>
-                  <p className="text-[11px] text-[#6E3B41]">
-                    {targetStorage === 'drive'
-                      ? 'Lưu trực tiếp lên Google Drive — không chiếm bộ nhớ IndexedDB trình duyệt.'
-                      : 'Lưu cục bộ trong IndexedDB trình duyệt trên máy tính này.'}
+            <form id="upload-files-form" onSubmit={handleSubmitFiles} className="space-y-4">
+              {/* Storage Destination Selector */}
+              <div className="rounded-[16px] border border-[#F2D2D2] bg-[#FFF7F7] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold text-[#1A1A1A]">Nơi lưu trữ tệp gốc</p>
+                  <p className="text-xs text-[#6E3B41] mt-0.5">
+                    {storageTarget === 'supabase'
+                      ? 'Đẩy trực tiếp vào Supabase Storage bucket "documents" và bảng "materials".'
+                      : 'Tải lên thư mục TOEIC 1012 trên Google Drive và đồng bộ danh mục lên Supabase.'}
                   </p>
                 </div>
 
-                <div
-                  className="inline-flex items-center p-1 rounded-full bg-white border border-[#F2C6C6] shrink-0 self-start sm:self-auto"
-                  role="group"
-                  aria-label="Chọn nơi lưu trữ tệp"
-                >
+                <div className="inline-flex items-center p-1 rounded-full bg-white border border-[#F2C6C6] shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      setTargetStorage('local');
-                      if (fileError) setFileError('');
-                    }}
-                    aria-pressed={targetStorage === 'local'}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                      targetStorage === 'local'
+                    onClick={() => setStorageTarget('supabase')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
+                      storageTarget === 'supabase'
                         ? 'bg-[#C93B4B] text-white'
                         : 'text-[#6E3B41] hover:text-[#1A1A1A]'
                     }`}
                   >
-                    <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>IndexedDB</span>
+                    <Database className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Supabase</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setTargetStorage('drive');
-                      if (fileError) setFileError('');
-                    }}
-                    aria-pressed={targetStorage === 'drive'}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                      targetStorage === 'drive'
+                    onClick={() => setStorageTarget('gdrive')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
+                      storageTarget === 'gdrive'
                         ? 'bg-[#C93B4B] text-white'
                         : 'text-[#6E3B41] hover:text-[#1A1A1A]'
                     }`}
@@ -470,8 +332,8 @@ export function UploadModal({
                 </div>
               </div>
 
-              {targetStorage === 'drive' && !googleConnected && (
-                <div className="p-4 rounded-[16px] bg-white border border-[#F28482] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              {storageTarget === 'gdrive' && !isDriveSignedIn && (
+                <div className="rounded-[16px] border border-[#F28482] bg-[#FFF7F7] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <p className="text-xs text-[#6B1D26] font-medium">
                     Bạn cần đăng nhập tài khoản Google để tải tệp trực tiếp lên Google Drive.
                   </p>
@@ -479,416 +341,380 @@ export function UploadModal({
                 </div>
               )}
 
+              {storageTarget === 'gdrive' && isDriveSignedIn && googleProfile && (
+                <div className="rounded-[14px] border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-2.5 text-xs text-[#166534] font-medium">
+                  Đang kết nối Google Drive: <strong>{googleProfile.email}</strong>
+                </div>
+              )}
+
               {/* Drag & Drop Zone */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
-                  setIsDragging(true);
+                  setDragOver(true);
                 }}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={handleDrop}
-                className={`rounded-[20px] border-2 border-dashed p-7 text-center transition-colors ${
-                  isDragging
-                    ? 'border-[#C93B4B] bg-[#FCE4E4]/70'
-                    : 'border-[#F28482] bg-[#FFF7F7]'
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  if (e.dataTransfer.files) appendFiles(e.dataTransfer.files);
+                }}
+                className={`rounded-[18px] border-2 border-dashed p-7 text-center transition-colors ${
+                  dragOver
+                    ? 'border-[#C93B4B] bg-[#FCE4E4]/50'
+                    : 'border-[#F28482] bg-[#FFF7F7]/70'
                 }`}
               >
+                <div className="w-12 h-12 mx-auto rounded-2xl bg-white border border-[#F2C6C6] text-[#C93B4B] flex items-center justify-center mb-3">
+                  <FilePlus2 className="w-6 h-6" aria-hidden="true" />
+                </div>
+                <p className="font-display text-sm font-bold text-[#1A1A1A]">
+                  Kéo và thả nhiều tệp vào đây (10–20 tệp cùng lúc)
+                </p>
+                <p className="text-xs text-[#6E3B41] mt-1">
+                  {storageTarget === 'supabase'
+                    ? 'Tệp sẽ được đẩy lên bucket "documents" và ghi nhận vào bảng "materials".'
+                    : 'Tệp sẽ được tải trực tiếp lên thư mục TOEIC 1012 trên Google Drive.'}
+                </p>
                 <input
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept={ACCEPTED_FILE_EXTENSIONS.join(',')}
-                  onChange={(e) => {
-                    if (e.target.files) {
-                      enqueueFiles(e.target.files);
-                      e.target.value = '';
-                    }
-                  }}
                   className="hidden"
+                  accept=".html,.htm,.pdf,.docx,.doc,.xlsx,.xls,.tex,.mp3,.wav,.m4a,.mp4,.webm,.png,.jpg,.jpeg,.webp,.gif"
+                  onChange={(e) => {
+                    if (e.target.files) appendFiles(e.target.files);
+                    e.target.value = '';
+                  }}
                 />
-                <div className="w-12 h-12 mx-auto rounded-2xl bg-white border border-[#F2C6C6] text-[#C93B4B] flex items-center justify-center mb-3">
-                  <UploadCloud className="w-6 h-6" aria-hidden="true" />
-                </div>
-                <p className="font-display font-bold text-sm text-[#1A1A1A]">
-                  Kéo và thả nhiều tệp vào đây (10–20 tệp cùng lúc)
-                </p>
-                <p className="text-xs text-[#6E3B41] mt-1">
-                  {targetStorage === 'drive'
-                    ? 'Tệp sẽ được tải trực tiếp lên thư mục TOEIC 1012 trên Google Drive'
-                    : 'Tệp được lưu trực tiếp vào IndexedDB không giới hạn 5MB'}
-                </p>
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="mt-4 px-5 py-2 rounded-full bg-white border border-[#F28482] hover:bg-[#FCE4E4] text-[#6B1D26] font-semibold text-xs transition-colors cursor-pointer"
+                  className="mt-4 px-5 py-2 rounded-full bg-white border border-[#F28482] hover:border-[#C93B4B] text-xs font-semibold text-[#6B1D26] transition-colors cursor-pointer"
                 >
                   Chọn tệp từ máy tính
                 </button>
               </div>
 
-              {fileError && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2.5 p-3.5 rounded-[14px] bg-[#FEE2E2] text-[#B81D24] text-xs font-medium"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                  <span>{fileError}</span>
-                </div>
-              )}
+              {/* Staged File List */}
+              {stagedFiles.length > 0 && (
+                <div className="space-y-3">
+                  <p className="text-xs font-bold text-[#6B1D26]">
+                    Hàng đợi tải lên ({stagedFiles.length} tệp)
+                  </p>
 
-              {/* Batch Configuration Bar */}
-              {queue.length > 0 && (
-                <div className="space-y-4">
-                  <div className="p-4 rounded-[16px] bg-[#FFF7F7] border border-[#F2D2D2] flex flex-wrap items-end justify-between gap-3">
-                    <div className="flex flex-wrap items-end gap-3">
-                      <div>
-                        <label
-                          htmlFor="batch-folder-select"
-                          className="block text-xs font-semibold text-[#6E3B41] mb-1"
-                        >
-                          Áp dụng chung Thư mục
-                        </label>
-                        <select
-                          id="batch-folder-select"
-                          value={batchFolderId}
-                          onChange={(e) => applyBatchFolder(e.target.value)}
-                          className="rounded-full bg-white border border-[#F28482] px-3.5 py-1.5 text-xs font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
-                        >
-                          {folders.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.name} ({f.prefix}_XX)
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="batch-category-select"
-                          className="block text-xs font-semibold text-[#6E3B41] mb-1"
-                        >
-                          Phân loại chung
-                        </label>
-                        <select
-                          id="batch-category-select"
-                          value={batchCategory}
-                          onChange={(e) => applyBatchCategory(e.target.value as MaterialCategory)}
-                          className="rounded-full bg-white border border-[#F28482] px-3.5 py-1.5 text-xs font-medium text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
-                        >
-                          {(Object.keys(CATEGORY_LABELS) as MaterialCategory[]).map((cat) => (
-                            <option key={cat} value={cat}>
-                              {CATEGORY_LABELS[cat]}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={renumberQueueIds}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white border border-[#F28482] hover:bg-[#FCE4E4] text-[#6B1D26] font-semibold text-xs transition-colors cursor-pointer"
-                    >
-                      <Hash className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Đánh số ID tăng dần</span>
-                    </button>
-                  </div>
-
-                  {/* Staged Queue Items */}
-                  <div className="space-y-3">
-                    {queue.map((q) => (
+                  {stagedFiles.map((item) => {
+                    const detected = detectFileFormat(item.file.name);
+                    return (
                       <div
-                        key={q.tempId}
-                        className="p-4 rounded-[16px] bg-white border border-[#F2D2D2] space-y-3"
+                        key={item.localId}
+                        className="rounded-[16px] border border-[#F2D2D2] bg-white p-4 space-y-3"
                       >
                         <div className="flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <FormatIcon
-                              format={q.format}
-                              extension={q.extension}
-                              className="w-4 h-4 text-[#C93B4B] shrink-0"
-                            />
-                            <span className="text-xs font-semibold text-[#1A1A1A] truncate">
-                              {q.file.name}
-                            </span>
-                            <span className="text-xs font-mono text-[#6E3B41] shrink-0">
-                              {getExtensionLabel(q.extension)} · {formatBytes(q.file.size)}
-                            </span>
+                          <div className="min-w-0">
+                            <p className="text-xs font-mono font-semibold text-[#C93B4B] truncate">
+                              {item.file.name} · .{detected.extension.toUpperCase()} ·{' '}
+                              {formatFileSize(item.file.size)}
+                            </p>
                           </div>
                           <button
                             type="button"
-                            onClick={() => removeQueuedItem(q.tempId)}
-                            aria-label={`Bỏ tệp ${q.file.name}`}
-                            className="p-1.5 rounded-full text-[#6E3B41] hover:bg-[#FEE2E2] hover:text-[#B81D24] cursor-pointer"
+                            onClick={() =>
+                              setStagedFiles((prev) =>
+                                prev.filter((x) => x.localId !== item.localId),
+                              )
+                            }
+                            aria-label={`Xóa tệp ${item.file.name} khỏi hàng đợi`}
+                            className="p-1.5 rounded-full text-[#6E3B41] hover:text-[#B81D24] hover:bg-[#FEE2E2] cursor-pointer"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                          <div className="sm:col-span-3">
-                            <label className="block text-[11px] font-semibold text-[#6E3B41] mb-1">
-                              Mã bài tập (ID)
-                            </label>
-                            <input
-                              type="text"
-                              value={q.id}
-                              onChange={(e) => updateQueuedItem(q.tempId, { id: e.target.value })}
-                              className="w-full rounded-xl border border-[#F2C6C6] px-3 py-1.5 text-xs font-mono font-semibold text-[#C93B4B] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
-                            />
-                          </div>
                           <div className="sm:col-span-5">
-                            <label className="block text-[11px] font-semibold text-[#6E3B41] mb-1">
-                              Tiêu đề hiển thị
+                            <label className="block text-[11px] font-bold text-[#6E3B41] mb-1">
+                              Tiêu đề tài liệu *
                             </label>
                             <input
                               type="text"
-                              value={q.title}
-                              onChange={(e) => updateQueuedItem(q.tempId, { title: e.target.value })}
-                              className="w-full rounded-xl border border-[#F2C6C6] px-3 py-1.5 text-xs text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                              value={item.title}
+                              onChange={(e) =>
+                                updateStagedItem(item.localId, { title: e.target.value })
+                              }
+                              required
+                              className="w-full rounded-[12px] border border-[#F2C6C6] bg-[#FFF7F7] focus:bg-white px-3 py-2 text-xs text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
                             />
                           </div>
-                          <div className="sm:col-span-4">
-                            <label className="block text-[11px] font-semibold text-[#6E3B41] mb-1">
-                              Thư mục
+
+                          <div className="sm:col-span-3">
+                            <label className="block text-[11px] font-bold text-[#6E3B41] mb-1">
+                              Danh mục / Thư mục
                             </label>
                             <select
-                              value={q.folderId}
-                              onChange={(e) =>
-                                updateQueuedItem(q.tempId, { folderId: e.target.value })
-                              }
-                              className="w-full rounded-xl border border-[#F2C6C6] px-3 py-1.5 text-xs text-[#1A1A1A] bg-white focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                              value={item.folder}
+                              onChange={(e) => {
+                                const folder = e.target.value;
+                                updateStagedItem(item.localId, {
+                                  folder,
+                                  code: suggestMaterialCode(folder, existingCodes),
+                                });
+                              }}
+                              className="w-full rounded-[12px] border border-[#F2C6C6] bg-[#FFF7F7] px-3 py-2 text-xs text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
                             >
                               {folders.map((f) => (
-                                <option key={f.id} value={f.id}>
+                                <option key={f.id} value={f.name}>
                                   {f.name}
                                 </option>
                               ))}
                             </select>
                           </div>
-                        </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                          <div className="sm:col-span-4">
-                            <label className="block text-[11px] font-semibold text-[#6E3B41] mb-1">
+                          <div className="sm:col-span-2">
+                            <label className="block text-[11px] font-bold text-[#6E3B41] mb-1">
+                              Mã ID
+                            </label>
+                            <input
+                              type="text"
+                              value={item.code}
+                              onChange={(e) =>
+                                updateStagedItem(item.localId, { code: e.target.value })
+                              }
+                              className="w-full rounded-[12px] border border-[#F2C6C6] bg-[#FFF7F7] px-3 py-2 text-xs font-mono font-bold text-[#C93B4B] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                            />
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block text-[11px] font-bold text-[#6E3B41] mb-1">
                               Phân loại
                             </label>
                             <select
-                              value={q.category}
+                              value={item.accessCategory}
                               onChange={(e) =>
-                                updateQueuedItem(q.tempId, {
-                                  category: e.target.value as MaterialCategory,
+                                updateStagedItem(item.localId, {
+                                  accessCategory: e.target.value as AccessCategory,
                                 })
                               }
-                              className="w-full rounded-xl border border-[#F2C6C6] px-3 py-1.5 text-xs text-[#1A1A1A] bg-white focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                              className="w-full rounded-[12px] border border-[#F2C6C6] bg-[#FFF7F7] px-2.5 py-2 text-xs text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
                             >
-                              {(Object.keys(CATEGORY_LABELS) as MaterialCategory[]).map((cat) => (
+                              {ACCESS_CATEGORIES.map((cat) => (
                                 <option key={cat} value={cat}>
-                                  {CATEGORY_LABELS[cat]}
+                                  {cat}
                                 </option>
                               ))}
                             </select>
                           </div>
-                          <div className="sm:col-span-8">
-                            <label className="block text-[11px] font-semibold text-[#6E3B41] mb-1">
-                              Ghi chú nội bộ (tùy chọn)
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#6E3B41] mb-1">
+                              Mã Key khóa riêng (Tùy chọn)
                             </label>
                             <input
                               type="text"
-                              value={q.notes}
-                              onChange={(e) => updateQueuedItem(q.tempId, { notes: e.target.value })}
-                              placeholder="vd: Giao về nhà buổi 3..."
-                              className="w-full rounded-xl border border-[#F2C6C6] px-3 py-1.5 text-xs text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                              value={item.fileKey}
+                              onChange={(e) =>
+                                updateStagedItem(item.localId, { fileKey: e.target.value })
+                              }
+                              placeholder="Để trống nếu mở tự do..."
+                              className="w-full rounded-[12px] border border-[#F2C6C6] bg-[#FFF7F7] px-3 py-1.5 text-xs font-mono text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#6E3B41] mb-1">
+                              Mô tả ngắn (Tùy chọn)
+                            </label>
+                            <input
+                              type="text"
+                              value={item.description}
+                              onChange={(e) =>
+                                updateStagedItem(item.localId, {
+                                  description: e.target.value,
+                                })
+                              }
+                              placeholder="Ghi chú nội dung buổi học..."
+                              className="w-full rounded-[12px] border border-[#F2C6C6] bg-[#FFF7F7] px-3 py-1.5 text-xs text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
                             />
                           </div>
                         </div>
                       </div>
-                    ))}
-                  </div>
+                    );
+                  })}
                 </div>
               )}
-            </div>
+            </form>
           ) : (
-            /* External URL Form */
-            <form id="external-url-form" onSubmit={handleSaveExternalUrl} className="space-y-4" noValidate>
+            <form id="upload-url-form" onSubmit={handleSubmitUrl} className="space-y-4">
               <div>
-                <label htmlFor="upload-link-url" className="block text-xs font-semibold text-[#1A1A1A] mb-1.5">
-                  Đường dẫn tài liệu ngoài (GitHub Pages, Google Drive, YouTube, Quizlet...)
+                <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                  Đường link tài liệu (GitHub Pages, Quizlet, YouTube, PDF...) *
                 </label>
                 <input
-                  id="upload-link-url"
                   type="url"
-                  value={linkUrl}
-                  onChange={(e) => {
-                    setLinkUrl(e.target.value);
-                    if (linkErrors.externalUrl) {
-                      setLinkErrors((prev) => ({ ...prev, externalUrl: '' }));
-                    }
-                  }}
-                  placeholder="https://toeic1012.github.io/smart-listening-03"
+                  value={urlValue}
+                  onChange={(e) => setUrlValue(e.target.value)}
+                  placeholder="https://toeic1012.github.io/..."
+                  required
                   className="w-full rounded-[14px] border border-[#F28482] bg-[#FFF7F7] focus:bg-white px-4 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
                 />
-                {linkUrl.trim().startsWith('http') && !linkErrors.externalUrl && (
-                  <p className="mt-1 text-xs text-[#6E3B41]">
-                    Nguồn nhận diện: <strong className="text-[#6B1D26]">{detectExternalPlatform(linkUrl)}</strong>
-                  </p>
-                )}
-                {linkErrors.externalUrl && (
-                  <p role="alert" className="mt-1 text-xs font-medium text-[#B81D24]">
-                    {linkErrors.externalUrl}
-                  </p>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
-                <div className="sm:col-span-4">
-                  <label htmlFor="upload-link-id" className="block text-xs font-semibold text-[#1A1A1A] mb-1.5">
-                    Mã bài tập (ID)
-                  </label>
-                  <input
-                    id="upload-link-id"
-                    type="text"
-                    value={linkId}
-                    onChange={(e) => {
-                      setLinkId(e.target.value);
-                      if (linkErrors.id) setLinkErrors((prev) => ({ ...prev, id: '' }));
-                    }}
-                    placeholder="vd: SL_03"
-                    className="w-full rounded-[14px] border border-[#F2C6C6] px-3.5 py-2.5 text-sm font-mono font-semibold text-[#C93B4B] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
-                  />
-                  {linkErrors.id && (
-                    <p role="alert" className="mt-1 text-xs font-medium text-[#B81D24]">
-                      {linkErrors.id}
-                    </p>
-                  )}
-                </div>
-
-                <div className="sm:col-span-8">
-                  <label htmlFor="upload-link-title" className="block text-xs font-semibold text-[#1A1A1A] mb-1.5">
-                    Tiêu đề hiển thị
-                  </label>
-                  <input
-                    id="upload-link-title"
-                    type="text"
-                    value={linkTitle}
-                    onChange={(e) => {
-                      setLinkTitle(e.target.value);
-                      if (linkErrors.title) setLinkErrors((prev) => ({ ...prev, title: '' }));
-                    }}
-                    placeholder="vd: Luyện đề ETS 2026 — Test 01 Online"
-                    className="w-full rounded-[14px] border border-[#F2C6C6] px-3.5 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
-                  />
-                  {linkErrors.title && (
-                    <p role="alert" className="mt-1 text-xs font-medium text-[#B81D24]">
-                      {linkErrors.title}
-                    </p>
-                  )}
-                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label htmlFor="upload-link-folder" className="block text-xs font-semibold text-[#1A1A1A] mb-1.5">
-                    Thư mục / Khóa học
+                  <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                    Tiêu đề tài liệu *
+                  </label>
+                  <input
+                    type="text"
+                    value={urlTitle}
+                    onChange={(e) => setUrlTitle(e.target.value)}
+                    placeholder="Ví dụ: ETS 2026 — Full Test 01 Online"
+                    required
+                    className="w-full rounded-[14px] border border-[#F2C6C6] bg-[#FFF7F7] focus:bg-white px-4 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                    Danh mục / Thư mục
                   </label>
                   <select
-                    id="upload-link-folder"
-                    value={linkFolderId}
-                    onChange={(e) => handleLinkFolderChange(e.target.value)}
-                    className="w-full rounded-[14px] border border-[#F2C6C6] bg-white px-3.5 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                    value={urlFolder}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setUrlFolder(next);
+                      if (next !== CUSTOM_CATEGORY_VALUE) {
+                        setUrlCode(suggestMaterialCode(next, existingCodes));
+                      }
+                    }}
+                    className="w-full rounded-[14px] border border-[#F2C6C6] bg-[#FFF7F7] px-4 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
                   >
                     {folders.map((f) => (
-                      <option key={f.id} value={f.id}>
+                      <option key={f.id} value={f.name}>
                         {f.name}
+                      </option>
+                    ))}
+                    <option value={CUSTOM_CATEGORY_VALUE}>+ Nhập danh mục mới...</option>
+                  </select>
+                </div>
+              </div>
+
+              {urlFolder === CUSTOM_CATEGORY_VALUE && (
+                <div>
+                  <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                    Tên danh mục mới
+                  </label>
+                  <input
+                    type="text"
+                    value={customUrlFolder}
+                    onChange={(e) => setCustomUrlFolder(e.target.value)}
+                    placeholder="Nhập tên chuyên đề..."
+                    className="w-full rounded-[14px] border border-[#F28482] bg-[#FFF7F7] px-4 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                    Mã ID
+                  </label>
+                  <input
+                    type="text"
+                    value={urlCode}
+                    onChange={(e) => setUrlCode(e.target.value)}
+                    className="w-full rounded-[14px] border border-[#F2C6C6] bg-[#FFF7F7] px-4 py-2 text-sm font-mono font-bold text-[#C93B4B] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                    Phân loại học liệu
+                  </label>
+                  <select
+                    value={urlAccess}
+                    onChange={(e) => setUrlAccess(e.target.value as AccessCategory)}
+                    className="w-full rounded-[14px] border border-[#F2C6C6] bg-[#FFF7F7] px-3 py-2 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                  >
+                    {ACCESS_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div>
-                  <label htmlFor="upload-link-category" className="block text-xs font-semibold text-[#1A1A1A] mb-1.5">
-                    Phân loại tài liệu
+                  <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                    Mã Key khóa (Tùy chọn)
                   </label>
-                  <select
-                    id="upload-link-category"
-                    value={linkCategory}
-                    onChange={(e) => setLinkCategory(e.target.value as MaterialCategory)}
-                    className="w-full rounded-[14px] border border-[#F2C6C6] bg-white px-3.5 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
-                  >
-                    {(Object.keys(CATEGORY_LABELS) as MaterialCategory[]).map((cat) => (
-                      <option key={cat} value={cat}>
-                        {CATEGORY_LABELS[cat]}
-                      </option>
-                    ))}
-                  </select>
+                  <input
+                    type="text"
+                    value={urlFileKey}
+                    onChange={(e) => setUrlFileKey(e.target.value)}
+                    placeholder="Để trống nếu mở"
+                    className="w-full rounded-[14px] border border-[#F2C6C6] bg-[#FFF7F7] px-3 py-2 text-sm font-mono text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                  />
                 </div>
               </div>
 
-              <p className="text-xs text-[#6E3B41] bg-[#FFF7F7] border border-[#FCE4E4] rounded-[14px] px-3.5 py-2.5">
-                Tài liệu mới sẽ tự động được khóa bằng mã Key mặc định. Để xem hoặc thay đổi mã Key,
-                vui lòng vào mục <strong className="text-[#6B1D26]">Quản lý mã Key</strong> và xác
-                thực Key Giáo viên.
-              </p>
-
               <div>
-                <label htmlFor="upload-link-notes" className="block text-xs font-semibold text-[#1A1A1A] mb-1.5">
-                  Ghi chú nội bộ
+                <label className="block text-xs font-bold text-[#1A1A1A] mb-1.5">
+                  Mô tả ngắn
                 </label>
                 <textarea
-                  id="upload-link-notes"
                   rows={2}
-                  value={linkNotes}
-                  onChange={(e) => setLinkNotes(e.target.value)}
-                  placeholder="Ghi chú cho giáo viên về thời điểm dùng tài liệu hoặc mật khẩu..."
-                  className="w-full rounded-[14px] border border-[#F2C6C6] px-3.5 py-2.5 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
+                  value={urlDesc}
+                  onChange={(e) => setUrlDesc(e.target.value)}
+                  placeholder="Ghi chú hướng dẫn cho học viên..."
+                  className="w-full rounded-[14px] border border-[#F2C6C6] bg-[#FFF7F7] px-4 py-2 text-sm text-[#1A1A1A] focus:outline-none focus:ring-2 focus:ring-[#C93B4B]"
                 />
               </div>
             </form>
           )}
+
+          {errorMsg && (
+            <p role="alert" className="text-xs font-semibold text-[#B81D24]">
+              {errorMsg}
+            </p>
+          )}
         </div>
 
-        {/* Footer Actions */}
-        <div className="px-6 py-4 bg-[#FFF7F7] border-t border-[#FCE4E4] flex items-center justify-between gap-3">
-          <span className="text-xs text-[#6E3B41]">
+        {/* Footer */}
+        <div className="px-6 py-4 bg-[#FFF7F7] border-t border-[#FCE4E4] flex items-center justify-between gap-3 shrink-0">
+          <p className="text-xs text-[#6E3B41]">
             {activeTab === 'files'
-              ? queue.length > 0
-                ? `Đang chuẩn bị lưu ${queue.length} tệp vào thư viện`
-                : 'Chưa có tệp nào trong hàng đợi'
-              : 'Đường link sẽ được đưa vào danh sách đồng bộ ngay'}
-          </span>
+              ? stagedFiles.length === 0
+                ? 'Chưa có tệp nào trong hàng đợi'
+                : `Sẵn sàng tải lên ${stagedFiles.length} tệp`
+              : 'Lưu liên kết trực tuyến vào bảng materials'}
+          </p>
 
           <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={onClose}
-              className="px-5 py-2.5 rounded-full bg-white border border-[#F2C6C6] text-[#6E3B41] hover:text-[#1A1A1A] font-semibold text-xs transition-colors cursor-pointer"
+              disabled={submitting}
+              className="px-5 py-2 rounded-full bg-white border border-[#F2C6C6] text-[#6E3B41] font-semibold text-xs hover:text-[#1A1A1A] cursor-pointer"
             >
               Hủy
             </button>
-
-            {activeTab === 'files' ? (
-              <button
-                type="button"
-                disabled={isSaving || queue.length === 0}
-                onClick={handleSaveBatch}
-                className="px-6 py-2.5 rounded-full bg-[#C93B4B] hover:bg-[#B32E3D] disabled:opacity-50 disabled:cursor-not-allowed text-white font-display font-semibold text-xs transition-colors cursor-pointer"
-              >
-                {isSaving
-                  ? 'Đang lưu...'
-                  : queue.length > 1
-                    ? `Lưu tất cả (${queue.length} tệp)`
-                    : 'Lưu tài liệu'}
-              </button>
-            ) : (
-              <button
-                type="submit"
-                form="external-url-form"
-                disabled={isSaving}
-                className="px-6 py-2.5 rounded-full bg-[#C93B4B] hover:bg-[#B32E3D] disabled:opacity-50 text-white font-display font-semibold text-xs transition-colors cursor-pointer"
-              >
-                {isSaving ? 'Đang lưu...' : 'Lưu liên kết'}
-              </button>
-            )}
+            <button
+              type="submit"
+              form={activeTab === 'files' ? 'upload-files-form' : 'upload-url-form'}
+              disabled={submitting || (activeTab === 'files' && stagedFiles.length === 0)}
+              className="inline-flex items-center gap-2 px-5 py-2 rounded-full bg-[#C93B4B] hover:bg-[#B32E3D] text-white font-display font-semibold text-xs transition-colors cursor-pointer disabled:opacity-55"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  <span>Đang lưu...</span>
+                </>
+              ) : (
+                <span>Lưu tài liệu</span>
+              )}
+            </button>
           </div>
         </div>
       </div>

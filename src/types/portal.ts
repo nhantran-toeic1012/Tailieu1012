@@ -1,4 +1,11 @@
-export type MaterialFormat = 'html' | 'pdf' | 'audio' | 'video' | 'document' | 'link';
+export type MaterialFormat =
+  | 'html'
+  | 'pdf'
+  | 'audio'
+  | 'video'
+  | 'image'
+  | 'document'
+  | 'link';
 
 export type MaterialExtension =
   | 'html'
@@ -10,73 +17,101 @@ export type MaterialExtension =
   | 'wav'
   | 'm4a'
   | 'mp4'
+  | 'png'
+  | 'jpg'
+  | 'webp'
   | 'url';
 
-export type MaterialCategory = 'student' | 'teacher_key' | 'password_locked';
+export type AccessCategory = 'Bản học viên' | 'Có đáp án GV' | 'Khóa mật khẩu';
 
-export type SortOption = 'newest' | 'id_asc' | 'title_asc' | 'size_desc';
+export type StorageSource = 'supabase' | 'gdrive' | 'url';
+
+export type SortOption = 'newest' | 'oldest' | 'title_asc' | 'code_asc';
 
 export type ViewMode = 'grid' | 'table';
+
+export type WorkspaceSection = 'materials' | 'keys' | 'student_codes' | 'gdrive';
+
+/**
+ * Exact row shape stored in Supabase `materials` table.
+ */
+export interface SupabaseMaterialRecord {
+  id: string | number;
+  title: string;
+  category: string;
+  file_url: string;
+  file_name: string;
+  created_at: string;
+}
+
+/**
+ * Enriched portal item combining the Supabase `materials` record
+ * with client-side portal metadata (Mã ID, access category, file key, description).
+ */
+export interface MaterialItem extends SupabaseMaterialRecord {
+  folder: string;
+  code: string;
+  format: MaterialFormat;
+  extension: MaterialExtension;
+  fileSize: number;
+  description: string;
+  accessCategory: AccessCategory;
+  fileKey?: string;
+  externalUrl?: string;
+  sourceType: StorageSource;
+  driveFileId?: string;
+  driveWebViewLink?: string;
+}
+
+export interface MaterialMetadataOverride {
+  code?: string;
+  description?: string;
+  accessCategory?: AccessCategory;
+  fileKey?: string;
+  fileSize?: number;
+  driveFileId?: string;
+  driveWebViewLink?: string;
+}
 
 export interface FolderItem {
   id: string;
   name: string;
-  prefix: string;
-  description?: string;
   createdAt: string;
 }
 
-export interface MaterialItem {
-  uid: string;
+export interface StudentAccessCode {
   id: string;
-  title: string;
-  folderId: string;
-  format: MaterialFormat;
-  extension: MaterialExtension;
-  mimeType: string;
-  fileName?: string;
-  fileSize: number;
-  externalUrl?: string;
-  driveFileId?: string;
-  driveWebViewLink?: string;
-  sourceKind: 'blob' | 'link' | 'drive';
-  category: MaterialCategory;
-  accessKey?: string;
-  notes: string;
+  code: string;
+  label: string;
+  note?: string;
   createdAt: string;
-  updatedAt: string;
+  active: boolean;
 }
 
 export interface TeacherSettings {
-  pin: string;
-  studentAccessCodes: string[];
-  rememberSession: boolean;
-  defaultExportBaseUrl: string;
+  teacherKey: string;
   lockDownloads: boolean;
+  requireStudentCodeOnEntry: boolean;
+  defaultBaseUrl: string;
+  studentCodes: StudentAccessCode[];
 }
 
 export interface PortalBackupPayload {
-  version: 1;
+  version: number;
   exportedAt: string;
   folders: FolderItem[];
-  materials: MaterialItem[];
+  metadataById: Record<string, MaterialMetadataOverride>;
+  settings: TeacherSettings;
+  materialsSnapshot: MaterialItem[];
 }
 
-export interface SyncExportItem {
-  folder: string;
-  id: string;
-  title: string;
-  type: MaterialExtension;
-  url: string;
-  category: string;
-  locked: boolean;
-}
-
-export const CATEGORY_LABELS: Record<MaterialCategory, string> = {
-  student: 'Bản học viên',
-  teacher_key: 'Có đáp án GV',
-  password_locked: 'Khóa mật khẩu',
-};
+export const DEFAULT_MATERIAL_CATEGORIES = [
+  'Smart Listening',
+  'Master Reading',
+  'TOEIC Part 1-7',
+  'Ngữ pháp nền tảng',
+  'Video & Audio',
+] as const;
 
 export const FORMAT_LABELS: Record<MaterialFormat | 'all', string> = {
   all: 'Tất cả',
@@ -84,6 +119,13 @@ export const FORMAT_LABELS: Record<MaterialFormat | 'all', string> = {
   pdf: 'PDF',
   audio: 'Audio',
   video: 'Video',
+  image: 'Hình ảnh',
   document: 'Tài liệu (.docx/.xlsx/.tex)',
   link: 'Link ngoài',
 };
+
+export const ACCESS_CATEGORIES: AccessCategory[] = [
+  'Bản học viên',
+  'Có đáp án GV',
+  'Khóa mật khẩu',
+];
