@@ -89,7 +89,7 @@ export function StudentAccessGate({
         <div className="max-w-5xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-3">
             <img
-              src="/assets/logo-toeic-1012.png"
+              src="./assets/logo-toeic-1012.png"
               alt="TOEIC 1012"
               referrerPolicy="no-referrer"
               className="h-11 w-auto object-contain shrink-0"
